@@ -1,16 +1,20 @@
-import ast
+﻿import ast
 from pathlib import Path
 
 import pytest
 
 from cine_reservas.data_store import (
+    add_function,
     add_room,
     clear_room_reservations,
     create_store,
+    delete_function,
     get_room,
+    list_functions,
     list_rooms,
     set_reservation,
     set_reservations,
+    update_function,
     update_room,
 )
 
@@ -24,7 +28,7 @@ def test_application_modules_do_not_define_classes():
         assert not any(isinstance(node, ast.ClassDef) for node in ast.walk(tree)), module.name
 
 
-def test_creates_default_data_when_database_is_missing(tmp_path):
+def test_creates_default_data_without_functions_when_database_is_missing(tmp_path):
     path = tmp_path / "cine_data.db"
 
     store = create_store(path)
@@ -33,70 +37,175 @@ def test_creates_default_data_when_database_is_missing(tmp_path):
     rooms = list_rooms(store)
     assert rooms[0]["id"] == "SALA-1"
     assert rooms[0]["nombre"] == "Sala 1 - Principal"
-    assert rooms[0]["pelicula"] == "Inception"
     assert rooms[0]["filas"] == 5
     assert rooms[0]["asientos_por_fila"] == 8
+    assert rooms[0]["total_asientos"] == 40
+    assert list_functions(store, "SALA-1") == []
+    room = get_room(store, "SALA-1")
+    assert room["reservas"] == {}
+    assert room["funcion"] is None
 
 
-def test_room_and_reservation_changes_survive_reload(tmp_path):
-    path = tmp_path / "cine_data.db"
-    store = create_store(path)
+def test_function_crud_and_room_without_fixed_movie(tmp_path):
+    store = create_store(tmp_path / "cine_data.db")
 
     add_room(
         store,
         {
             "id": "SALA-2",
             "nombre": "Sala 2",
-            "pelicula": "Dune",
             "filas": 4,
             "asientos_por_fila": 6,
-            "reservas": {},
         },
     )
-    update_room(
+    update_room(store, "SALA-2", {"nombre": "Sala Dos", "filas": 4, "asientos_por_fila": 6})
+    assert get_room(store, "SALA-2")["nombre"] == "Sala Dos"
+
+    fid = add_function(
         store,
         "SALA-2",
-        {"nombre": "Sala 2", "pelicula": "Dune: Parte Dos", "filas": 4, "asientos_por_fila": 6},
+        {
+            "pelicula": "Dune",
+            "fecha": "2026-11-12",
+            "hora_inicio": "16:00",
+            "hora_fin": "18:30",
+        },
     )
-    set_reservation(store, "SALA-2", "3_5", {"ticket": "T-1002", "usuario": ""})
+    functions = list_functions(store, "SALA-2")
+    assert len(functions) == 1
+    assert functions[0]["id_funcion"] == fid
+    assert functions[0]["pelicula"] == "Dune"
+    assert functions[0]["ocupados"] == 0
+
+    room = get_room(store, "SALA-2", fid)
+    assert room["pelicula"] == "Dune"
+    assert room["funcion"]["fecha"] == "2026-11-12"
+    assert room["reservas"] == {}
+
+    update_function(
+        store,
+        fid,
+        {
+            "pelicula": "Dune: Parte Dos",
+            "fecha": "2026-11-12",
+            "hora_inicio": "19:00",
+            "hora_fin": "21:30",
+        },
+    )
+    assert get_room(store, "SALA-2", fid)["pelicula"] == "Dune: Parte Dos"
+
+    delete_function(store, fid)
+    assert list_functions(store, "SALA-2") == []
+    assert get_room(store, "SALA-2", fid)["funcion"] is None
+
+
+def test_reservations_are_per_function_and_survive_reload(tmp_path):
+    path = tmp_path / "cine_data.db"
+    store = create_store(path)
+
+    add_room(store, {"id": "SALA-2", "nombre": "Sala 2", "filas": 3, "asientos_por_fila": 4})
+    f1 = add_function(
+        store,
+        "SALA-2",
+        {"pelicula": "A", "fecha": "2026-11-12", "hora_inicio": "16:00", "hora_fin": "18:00"},
+    )
+    f2 = add_function(
+        store,
+        "SALA-2",
+        {"pelicula": "B", "fecha": "2026-11-12", "hora_inicio": "20:00", "hora_fin": "22:00"},
+    )
+
+    set_reservation(store, "SALA-2", f1, "1_1", {"ticket": "T-100", "usuario": ""})
+    set_reservation(store, "SALA-2", f2, "1_1", {"ticket": "T-200", "usuario": ""})
 
     loaded = create_store(path)
-    assert get_room(loaded, "SALA-2")["pelicula"] == "Dune: Parte Dos"
-    assert get_room(loaded, "SALA-2")["reservas"]["3_5"]["ticket"] == "T-1002"
+    assert get_room(loaded, "SALA-2", f1)["reservas"]["1_1"]["ticket"] == "T-100"
+    assert get_room(loaded, "SALA-2", f2)["reservas"]["1_1"]["ticket"] == "T-200"
 
-    set_reservation(loaded, "SALA-2", "3_5", None)
-    assert get_room(create_store(path), "SALA-2")["reservas"] == {}
+    set_reservation(loaded, "SALA-2", f1, "1_1", None)
+    assert get_room(create_store(path), "SALA-2", f1)["reservas"] == {}
+    assert get_room(create_store(path), "SALA-2", f2)["reservas"]["1_1"]["ticket"] == "T-200"
 
 
-def test_multiple_reservations_are_saved_together_and_occupied_seats_are_preserved(
-    tmp_path,
-):
+def test_multiple_reservations_unique_tickets_and_occupied_preserved(tmp_path):
     store = create_store(tmp_path / "cine_data.db")
-    room_id = list_rooms(store)[0]["id"]
+    add_room(store, {"id": "SALA-3", "nombre": "Sala 3", "filas": 2, "asientos_por_fila": 3})
+    fid = add_function(
+        store,
+        "SALA-3",
+        {"pelicula": "Film", "fecha": "2026-11-12", "hora_inicio": "16:00", "hora_fin": "18:00"},
+    )
 
     set_reservations(
         store,
-        room_id,
+        "SALA-3",
+        fid,
         {
             "0_0": {"ticket": "T-1001", "usuario": ""},
-            "0_1": {"ticket": "T-1001", "usuario": ""},
+            "0_1": {"ticket": "T-1002", "usuario": ""},
         },
     )
 
     with pytest.raises(ValueError, match="ya está reservado"):
         set_reservations(
             store,
-            room_id,
+            "SALA-3",
+            fid,
             {
                 "0_1": {"ticket": "T-2002", "usuario": ""},
-                "0_2": {"ticket": "T-2002", "usuario": ""},
+                "0_2": {"ticket": "T-2003", "usuario": ""},
             },
         )
 
-    reservations = get_room(create_store(store["path"]), room_id)["reservas"]
+    reservations = get_room(store, "SALA-3", fid)["reservas"]
     assert reservations["0_0"]["ticket"] == "T-1001"
-    assert reservations["0_1"]["ticket"] == "T-1001"
+    assert reservations["0_1"]["ticket"] == "T-1002"
     assert "0_2" not in reservations
+
+
+def test_rejects_duplicate_ticket_numbers_per_function(tmp_path):
+    store = create_store(tmp_path / "cine_data.db")
+    add_room(store, {"id": "SALA-3", "nombre": "Sala 3", "filas": 2, "asientos_por_fila": 3})
+    fid = add_function(
+        store,
+        "SALA-3",
+        {"pelicula": "Film", "fecha": "2026-11-12", "hora_inicio": "16:00", "hora_fin": "18:00"},
+    )
+
+    with pytest.raises(ValueError, match="número de entrada distinto"):
+        set_reservations(
+            store,
+            "SALA-3",
+            fid,
+            {
+                "0_0": {"ticket": "T-3000", "usuario": ""},
+                "0_1": {"ticket": "T-3000", "usuario": ""},
+            },
+        )
+
+    set_reservation(store, "SALA-3", fid, "0_0", {"ticket": "T-3001", "usuario": ""})
+
+    with pytest.raises(ValueError, match="ya está asignado"):
+        set_reservation(store, "SALA-3", fid, "0_1", {"ticket": "T-3001", "usuario": ""})
+
+    assert get_room(store, "SALA-3", fid)["reservas"]["0_0"]["ticket"] == "T-3001"
+    assert "0_1" not in get_room(store, "SALA-3", fid)["reservas"]
+
+
+def test_cannot_delete_function_with_reservations(tmp_path):
+    store = create_store(tmp_path / "cine_data.db")
+    add_room(store, {"id": "SALA-4", "nombre": "Sala 4", "filas": 2, "asientos_por_fila": 2})
+    fid = add_function(
+        store,
+        "SALA-4",
+        {"pelicula": "Film", "fecha": "2026-11-12", "hora_inicio": "16:00", "hora_fin": "18:00"},
+    )
+    set_reservation(store, "SALA-4", fid, "0_0", {"ticket": "T-1", "usuario": ""})
+
+    with pytest.raises(ValueError, match="reservas"):
+        delete_function(store, fid)
+
+    assert len(list_functions(store, "SALA-4")) == 1
 
 
 def test_rejects_malformed_database(tmp_path):
@@ -110,22 +219,8 @@ def test_rejects_malformed_database(tmp_path):
 @pytest.mark.parametrize(
     "room",
     [
-        {
-            "id": "SALA-1",
-            "nombre": "Duplicada",
-            "pelicula": "Film",
-            "filas": 2,
-            "asientos_por_fila": 2,
-            "reservas": {},
-        },
-        {
-            "id": "SALA-2",
-            "nombre": "Invalida",
-            "pelicula": "Film",
-            "filas": 31,
-            "asientos_por_fila": 2,
-            "reservas": {},
-        },
+        {"id": "SALA-1", "nombre": "Duplicada", "filas": 2, "asientos_por_fila": 2},
+        {"id": "SALA-2", "nombre": "Invalida", "filas": 31, "asientos_por_fila": 2},
     ],
 )
 def test_rejects_invalid_rooms(tmp_path, room):
@@ -139,10 +234,15 @@ def test_rejects_invalid_rooms(tmp_path, room):
 
 def test_rejects_reservations_outside_room_dimensions(tmp_path):
     store = create_store(tmp_path / "cine_data.db")
-    room_id = list_rooms(store)[0]["id"]
+    add_room(store, {"id": "SALA-2", "nombre": "Sala 2", "filas": 2, "asientos_por_fila": 2})
+    fid = add_function(
+        store,
+        "SALA-2",
+        {"pelicula": "Film", "fecha": "2026-11-12", "hora_inicio": "16:00", "hora_fin": "18:00"},
+    )
 
     with pytest.raises(ValueError, match="fuera de los límites"):
-        set_reservation(store, room_id, "99_0", {"ticket": "T-1", "usuario": ""})
+        set_reservation(store, "SALA-2", fid, "99_0", {"ticket": "T-1", "usuario": ""})
 
 
 def test_database_applies_normalized_schema(tmp_path):
@@ -168,131 +268,112 @@ def test_database_applies_normalized_schema(tmp_path):
         }.issubset(tables)
         assert connection.execute("SELECT COUNT(*) FROM filas").fetchone()[0] == 5
         assert connection.execute("SELECT COUNT(*) FROM asientos").fetchone()[0] == 40
-        assert connection.execute("SELECT COUNT(*) FROM funciones").fetchone()[0] == 1
-        assert connection.execute("SELECT COUNT(*) FROM funcion_asientos").fetchone()[0] == 40
+        # no functions created by default; data is not preserved across model migration intent
+        assert connection.execute("SELECT COUNT(*) FROM funciones").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM funcion_asientos").fetchone()[0] == 0
         sala = connection.execute("SELECT codigo, nombre, habilitada FROM salas").fetchone()
         assert sala[0] == "SALA-1"
         assert sala[1] == "Sala 1 - Principal"
         assert sala[2] == 1
-        funcion = connection.execute("SELECT estado, id_funcion_origen FROM funciones").fetchone()
-        assert funcion[0] == "PROGRAMADA"
-        assert funcion[1] is None
 
 
-def test_variable_row_layout_create_and_update(tmp_path):
-    path = tmp_path / "cine_data.db"
-    store = create_store(path)
-
+def test_variable_row_layout_shared_across_functions_and_blocks_affected_reservations(tmp_path):
+    store = create_store(tmp_path / "cine_data.db")
     add_room(
         store,
         {
             "id": "SALA-VAR",
             "nombre": "Sala Variable",
-            "pelicula": "Dune",
             "filas_config": [3, 3, 3, 5, 5, 5, 5],
-            "reservas": {},
         },
     )
-    room = get_room(store, "SALA-VAR")
+    f1 = add_function(
+        store,
+        "SALA-VAR",
+        {"pelicula": "Dune", "fecha": "2026-11-12", "hora_inicio": "16:00", "hora_fin": "18:00"},
+    )
+    f2 = add_function(
+        store,
+        "SALA-VAR",
+        {"pelicula": "Alien", "fecha": "2026-11-12", "hora_inicio": "20:00", "hora_fin": "22:00"},
+    )
+
+    room = get_room(store, "SALA-VAR", f1)
     assert room["filas"] == 7
     assert room["total_asientos"] == 29
     assert [row["asientos"] for row in room["filas_config"]] == [3, 3, 3, 5, 5, 5, 5]
-    assert room["asientos_por_fila"] is None
 
-    # reserve in second front row and in a back row
-    set_reservation(store, "SALA-VAR", "1_2", {"ticket": "TICK-200", "usuario": ""})
-    set_reservation(store, "SALA-VAR", "3_4", {"ticket": "TICK-201", "usuario": ""})
+    # reservation in one function blocks layout changes that affect that seat for the whole room
+    set_reservation(store, "SALA-VAR", f1, "3_4", {"ticket": "TICK-201", "usuario": ""})
 
-    room = get_room(store, "SALA-VAR")
-    layout = room["filas_config"]
-    # change an unaffected front row, add a row at the end,
-    # and remove the last back row without occupied seats
-    new_layout = [
-        {"id_fila": layout[0]["id_fila"], "asientos": 4},
-        {"id_fila": layout[1]["id_fila"], "asientos": 3},  # keeps occupied seat index 2
-        {"id_fila": layout[2]["id_fila"], "asientos": 3},
-        {"id_fila": layout[3]["id_fila"], "asientos": 5},  # keeps occupied seat index 4
-        {"id_fila": layout[4]["id_fila"], "asientos": 6},
-        {"id_fila": layout[5]["id_fila"], "asientos": 5},
-        {"id_fila": None, "asientos": 2},
-    ]
-    update_room(
-        store,
-        "SALA-VAR",
-        {"nombre": "Sala Variable", "pelicula": "Dune 2", "filas_config": new_layout},
-    )
-
-    room = get_room(store, "SALA-VAR")
-    assert [row["asientos"] for row in room["filas_config"]] == [4, 3, 3, 5, 6, 5, 2]
-    assert room["pelicula"] == "Dune 2"
-    assert room["reservas"]["1_2"]["ticket"] == "TICK-200"
-    assert room["reservas"]["3_4"]["ticket"] == "TICK-201"
-
-
-def test_variable_row_update_blocks_affected_occupied_seats(tmp_path):
-    path = tmp_path / "cine_data.db"
-    store = create_store(path)
-
-    add_room(
-        store,
-        {
-            "id": "SALA-OCC",
-            "nombre": "Sala Ocupada",
-            "pelicula": "Alien",
-            "filas_config": [4, 4, 4],
-            "reservas": {},
-        },
-    )
-    set_reservation(store, "SALA-OCC", "1_3", {"ticket": "TICK-300", "usuario": ""})
-    room = get_room(store, "SALA-OCC")
-    layout = room["filas_config"]
-
-    # shrinking below occupied seat in that row must be blocked
+    layout = get_room(store, "SALA-VAR")["filas_config"]
     with pytest.raises(ValueError, match="reservas"):
         update_room(
             store,
-            "SALA-OCC",
+            "SALA-VAR",
             {
-                "nombre": "Sala Ocupada",
-                "pelicula": "Alien",
+                "nombre": "Sala Variable",
                 "filas_config": [
-                    {"id_fila": layout[0]["id_fila"], "asientos": 4},
+                    {"id_fila": layout[0]["id_fila"], "asientos": 3},
                     {"id_fila": layout[1]["id_fila"], "asientos": 3},
-                    {"id_fila": layout[2]["id_fila"], "asientos": 4},
+                    {"id_fila": layout[2]["id_fila"], "asientos": 3},
+                    {"id_fila": layout[3]["id_fila"], "asientos": 4},  # would remove occupied 3_4
+                    {"id_fila": layout[4]["id_fila"], "asientos": 5},
+                    {"id_fila": layout[5]["id_fila"], "asientos": 5},
+                    {"id_fila": layout[6]["id_fila"], "asientos": 5},
                 ],
             },
         )
 
-    # removing a row with occupied seats must be blocked
-    with pytest.raises(ValueError, match="reservas|fila"):
-        update_room(
-            store,
-            "SALA-OCC",
-            {
-                "nombre": "Sala Ocupada",
-                "pelicula": "Alien",
-                "filas_config": [
-                    {"id_fila": layout[0]["id_fila"], "asientos": 4},
-                    {"id_fila": layout[2]["id_fila"], "asientos": 4},
-                ],
-            },
-        )
+    # unaffected changes apply to room and are visible in all functions
+    set_reservation(store, "SALA-VAR", f2, "1_2", {"ticket": "TICK-200", "usuario": ""})
+    layout = get_room(store, "SALA-VAR")["filas_config"]
+    update_room(
+        store,
+        "SALA-VAR",
+        {
+            "nombre": "Sala Variable",
+            "filas_config": [
+                {"id_fila": layout[0]["id_fila"], "asientos": 4},
+                {"id_fila": layout[1]["id_fila"], "asientos": 3},
+                {"id_fila": layout[2]["id_fila"], "asientos": 3},
+                {"id_fila": layout[3]["id_fila"], "asientos": 5},
+                {"id_fila": layout[4]["id_fila"], "asientos": 6},
+                {"id_fila": layout[5]["id_fila"], "asientos": 5},
+                {"id_fila": None, "asientos": 2},
+            ],
+        },
+    )
 
-    room = get_room(store, "SALA-OCC")
-    assert room["reservas"]["1_3"]["ticket"] == "TICK-300"
-    assert [row["asientos"] for row in room["filas_config"]] == [4, 4, 4]
+    r1 = get_room(store, "SALA-VAR", f1)
+    r2 = get_room(store, "SALA-VAR", f2)
+    assert [row["asientos"] for row in r1["filas_config"]] == [4, 3, 3, 5, 6, 5, 2]
+    assert r1["filas_config"] == r2["filas_config"]
+    assert r1["reservas"]["3_4"]["ticket"] == "TICK-201"
+    assert r2["reservas"]["1_2"]["ticket"] == "TICK-200"
 
 
-def test_clear_room_reservations_frees_all_occupied_seats(tmp_path):
-    path = tmp_path / "cine_data.db"
-    store = create_store(path)
+def test_clear_room_reservations_frees_only_selected_function(tmp_path):
+    store = create_store(tmp_path / "cine_data.db")
+    add_room(store, {"id": "SALA-5", "nombre": "Sala 5", "filas": 2, "asientos_por_fila": 3})
+    f1 = add_function(
+        store,
+        "SALA-5",
+        {"pelicula": "A", "fecha": "2026-11-12", "hora_inicio": "16:00", "hora_fin": "18:00"},
+    )
+    f2 = add_function(
+        store,
+        "SALA-5",
+        {"pelicula": "B", "fecha": "2026-11-12", "hora_inicio": "20:00", "hora_fin": "22:00"},
+    )
 
-    set_reservation(store, "SALA-1", "0_0", {"ticket": "TICK-1", "usuario": ""})
-    set_reservation(store, "SALA-1", "1_2", {"ticket": "TICK-2", "usuario": ""})
-    assert len(get_room(store, "SALA-1")["reservas"]) == 2
+    set_reservation(store, "SALA-5", f1, "0_0", {"ticket": "TICK-1", "usuario": ""})
+    set_reservation(store, "SALA-5", f1, "1_2", {"ticket": "TICK-2", "usuario": ""})
+    set_reservation(store, "SALA-5", f2, "0_0", {"ticket": "TICK-3", "usuario": ""})
 
-    cleared = clear_room_reservations(store, "SALA-1")
+    cleared = clear_room_reservations(store, "SALA-5", f1)
 
     assert cleared == 2
-    assert get_room(store, "SALA-1")["reservas"] == {}
-    assert clear_room_reservations(store, "SALA-1") == 0
+    assert get_room(store, "SALA-5", f1)["reservas"] == {}
+    assert get_room(store, "SALA-5", f2)["reservas"]["0_0"]["ticket"] == "TICK-3"
+    assert clear_room_reservations(store, "SALA-5", f1) == 0

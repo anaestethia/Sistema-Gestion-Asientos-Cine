@@ -1,7 +1,6 @@
 """Funciones de validación y persistencia usando SQLite (DER adaptado)."""
 
 import sqlite3
-from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +10,6 @@ STORE_PATH = "path"
 
 DEFAULT_ROOM_CODE = "SALA-1"
 DEFAULT_ROOM_NAME = "Sala 1 - Principal"
-DEFAULT_MOVIE = "Inception"
 DEFAULT_ROWS = 5
 DEFAULT_SEATS_PER_ROW = 8
 
@@ -67,6 +65,26 @@ def _initialize_schema(connection: sqlite3.Connection) -> None:
     )
 
 
+def _apply_migrations(connection: sqlite3.Connection) -> None:
+    version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+    if version < 1:
+        # Una entrada por asiento: se limpian reservas previas para evitar conflictos.
+        connection.execute(
+            """
+            UPDATE funcion_asientos
+            SET estado = 'DISPONIBLE', ticket = NULL
+            WHERE estado = 'OCUPADO'
+            """
+        )
+        version = 1
+    if version < 2:
+        # Funciones futuras por sala: se reinicia el estado de funciones/reservas.
+        connection.execute("DELETE FROM funcion_asientos")
+        connection.execute("DELETE FROM funciones")
+        version = 2
+    connection.execute(f"PRAGMA user_version = {version}")
+
+
 def _row_label(index: int) -> str:
     letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
     if index < 26:
@@ -103,60 +121,6 @@ def _create_seating(
     return fila_ids
 
 
-def _active_function_id(connection: sqlite3.Connection, sala_id: int) -> int | None:
-    row = connection.execute(
-        """
-        SELECT id_funcion
-        FROM funciones
-        WHERE id_sala = ? AND estado = 'PROGRAMADA'
-        ORDER BY fecha DESC, hora_inicio DESC, id_funcion DESC
-        LIMIT 1
-        """,
-        (sala_id,),
-    ).fetchone()
-    if row:
-        return int(row["id_funcion"])
-    row = connection.execute(
-        """
-        SELECT id_funcion
-        FROM funciones
-        WHERE id_sala = ?
-        ORDER BY id_funcion DESC
-        LIMIT 1
-        """,
-        (sala_id,),
-    ).fetchone()
-    return int(row["id_funcion"]) if row else None
-
-
-def _ensure_active_function(connection: sqlite3.Connection, sala_id: int, pelicula_id: int) -> int:
-    function_id = _active_function_id(connection, sala_id)
-    if function_id is not None:
-        return function_id
-    today = date.today().isoformat()
-    cursor = connection.execute(
-        """
-        INSERT INTO funciones
-            (fecha, hora_inicio, hora_fin, estado, id_sala, id_pelicula, id_funcion_origen)
-        VALUES (?, '19:30', '21:30', 'PROGRAMADA', ?, ?, NULL)
-        """,
-        (today, sala_id, pelicula_id),
-    )
-    function_id = int(cursor.lastrowid)
-    connection.execute(
-        """
-        INSERT INTO funcion_asientos (id_funcion, id_asiento, estado, ticket)
-        SELECT ?, a.id_asiento, 'DISPONIBLE', NULL
-        FROM asientos a
-        JOIN filas f ON f.id_fila = a.id_fila
-        WHERE f.id_sala = ?
-        ORDER BY f.id_fila, a.numero
-        """,
-        (function_id, sala_id),
-    )
-    return function_id
-
-
 def _sync_function_seats(connection: sqlite3.Connection, function_id: int, sala_id: int) -> None:
     connection.execute(
         """
@@ -172,23 +136,75 @@ def _sync_function_seats(connection: sqlite3.Connection, function_id: int, sala_
         """,
         (function_id, sala_id, function_id),
     )
+    # remove stale seat entries that no longer exist in sala layout
+    connection.execute(
+        """
+        DELETE FROM funcion_asientos
+        WHERE id_funcion = ?
+          AND id_asiento NOT IN (
+              SELECT a.id_asiento
+              FROM asientos a
+              JOIN filas f ON f.id_fila = a.id_fila
+              WHERE f.id_sala = ?
+          )
+        """,
+        (function_id, sala_id),
+    )
+
+
+def _sync_all_function_seats(connection: sqlite3.Connection, sala_id: int) -> None:
+    rows = connection.execute(
+        "SELECT id_funcion FROM funciones WHERE id_sala = ?",
+        (sala_id,),
+    ).fetchall()
+    for row in rows:
+        _sync_function_seats(connection, int(row["id_funcion"]), sala_id)
+
+
+def _sala_row_by_codigo(connection: sqlite3.Connection, room_id: str) -> sqlite3.Row | None:
+    return connection.execute(
+        "SELECT id_sala, codigo, nombre, habilitada FROM salas WHERE codigo = ?",
+        (room_id,),
+    ).fetchone()
+
+
+def _function_view_row(connection: sqlite3.Connection, function_id: int) -> sqlite3.Row | None:
+    return connection.execute(
+        """
+        SELECT f.id_funcion, f.fecha, f.hora_inicio, f.hora_fin, f.estado,
+               f.id_sala, p.titulo
+        FROM funciones f
+        JOIN peliculas p ON p.id_pelicula = f.id_pelicula
+        WHERE f.id_funcion = ?
+        """,
+        (function_id,),
+    ).fetchone()
+
+
+def _function_dict(func: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id_funcion": int(func["id_funcion"]),
+        "fecha": str(func["fecha"]),
+        "hora_inicio": str(func["hora_inicio"]),
+        "hora_fin": str(func["hora_fin"]),
+        "estado": str(func["estado"]),
+        "pelicula": str(func["titulo"]),
+        "id_sala": int(func["id_sala"]),
+    }
 
 
 def _create_room(
     connection: sqlite3.Connection,
     codigo: str,
     nombre: str,
-    pelicula: str,
     filas_asientos: list[int],
 ) -> int:
-    pelicula_id = _ensure_pelicula(connection, pelicula)
     cursor = connection.execute(
         "INSERT INTO salas (codigo, nombre, habilitada) VALUES (?, ?, 1)",
         (codigo, nombre),
     )
     sala_id = int(cursor.lastrowid)
     _create_seating(connection, sala_id, filas_asientos)
-    _ensure_active_function(connection, sala_id, pelicula_id)
     return sala_id
 
 
@@ -199,7 +215,6 @@ def _ensure_default_data(connection: sqlite3.Connection) -> None:
             connection,
             DEFAULT_ROOM_CODE,
             DEFAULT_ROOM_NAME,
-            DEFAULT_MOVIE,
             [DEFAULT_SEATS_PER_ROW] * DEFAULT_ROWS,
         )
 
@@ -210,6 +225,7 @@ def create_store(path: str | Path) -> dict[str, Any]:
     try:
         connection = _connect(path)
         _initialize_schema(connection)
+        _apply_migrations(connection)
         _ensure_default_data(connection)
         connection.commit()
         connection.close()
@@ -245,33 +261,22 @@ def _layout(connection: sqlite3.Connection, sala_id: int) -> list[dict[str, Any]
     return layout
 
 
-def _room_view(connection: sqlite3.Connection, sala_row: sqlite3.Row) -> dict[str, Any] | None:
+def _room_view(
+    connection: sqlite3.Connection, sala_row: sqlite3.Row, function_id: int | None = None
+) -> dict[str, Any] | None:
     sala_id = int(sala_row["id_sala"])
     filas_config = _layout(connection, sala_id)
-    function_id = _active_function_id(connection, sala_id)
     pelicula = ""
     reservas: dict[str, dict[str, str]] = {}
     function_info = None
+    selected_function_id = None
     if function_id is not None:
-        _sync_function_seats(connection, function_id, sala_id)
-        func = connection.execute(
-            """
-            SELECT f.id_funcion, f.fecha, f.hora_inicio, f.hora_fin, f.estado, p.titulo
-            FROM funciones f
-            JOIN peliculas p ON p.id_pelicula = f.id_pelicula
-            WHERE f.id_funcion = ?
-            """,
-            (function_id,),
-        ).fetchone()
-        if func:
+        func = _function_view_row(connection, function_id)
+        if func is not None and int(func["id_sala"]) == sala_id:
+            selected_function_id = int(func["id_funcion"])
+            _sync_function_seats(connection, selected_function_id, sala_id)
             pelicula = str(func["titulo"])
-            function_info = {
-                "id_funcion": int(func["id_funcion"]),
-                "fecha": str(func["fecha"]),
-                "hora_inicio": str(func["hora_inicio"]),
-                "hora_fin": str(func["hora_fin"]),
-                "estado": str(func["estado"]),
-            }
+            function_info = _function_dict(func)
             occupied = connection.execute(
                 """
                 SELECT fr.orden_fila, a.numero, fa.ticket
@@ -283,11 +288,12 @@ def _room_view(connection: sqlite3.Connection, sala_row: sqlite3.Row) -> dict[st
                 ) fr ON fr.id_fila = a.id_fila
                 WHERE fa.id_funcion = ? AND fa.estado = 'OCUPADO'
                 """,
-                (sala_id, function_id),
+                (sala_id, selected_function_id),
             ).fetchall()
             for row in occupied:
                 position = f"{int(row['orden_fila'])}_{int(row['numero']) - 1}"
                 reservas[position] = {"ticket": str(row["ticket"] or ""), "usuario": ""}
+
     asientos_lista = [row["asientos"] for row in filas_config]
     return {
         "id": str(sala_row["codigo"]),
@@ -301,6 +307,7 @@ def _room_view(connection: sqlite3.Connection, sala_row: sqlite3.Row) -> dict[st
         "total_asientos": sum(asientos_lista),
         "reservas": reservas,
         "funcion": function_info,
+        "selected_function_id": selected_function_id,
     }
 
 
@@ -315,29 +322,166 @@ def list_rooms(store: dict[str, Any]) -> list[dict[str, Any]]:
         return rooms
 
 
-def get_room(store: dict[str, Any], room_id: str | None) -> dict[str, Any] | None:
+def get_room(
+    store: dict[str, Any], room_id: str | None, function_id: int | None = None
+) -> dict[str, Any] | None:
     if room_id is None:
         return None
     path = store[STORE_PATH]
     with _connect(path) as connection:
-        sala_row = connection.execute(
-            "SELECT id_sala, codigo, nombre, habilitada FROM salas WHERE codigo = ?",
-            (room_id,),
-        ).fetchone()
+        sala_row = _sala_row_by_codigo(connection, room_id)
         if sala_row is None:
             return None
-        view = _room_view(connection, sala_row)
+        view = _room_view(connection, sala_row, function_id=function_id)
         connection.commit()
         return view
 
 
-def _validate_room_input(
-    nombre: str, pelicula: str, filas_asientos: list[int] | None = None
-) -> list[int]:
+def _validate_function_input(funcion: dict[str, Any]) -> tuple[str, str, str, str]:
+    pelicula = str(funcion.get("pelicula", "")).strip()
+    fecha = str(funcion.get("fecha", "")).strip()
+    hora_inicio = str(funcion.get("hora_inicio", "")).strip()
+    hora_fin = str(funcion.get("hora_fin", "")).strip()
+    if not pelicula:
+        raise ValueError("La película de la función es obligatoria.")
+    if not fecha:
+        raise ValueError("La fecha de la función es obligatoria.")
+    if not hora_inicio:
+        raise ValueError("La hora de inicio es obligatoria.")
+    if not hora_fin:
+        raise ValueError("La hora de fin es obligatoria.")
+    return pelicula, fecha, hora_inicio, hora_fin
+
+
+def list_functions(store: dict[str, Any], room_id: str) -> list[dict[str, Any]]:
+    path = store[STORE_PATH]
+    with _connect(path) as connection:
+        sala = _sala_row_by_codigo(connection, room_id)
+        if sala is None:
+            raise ValueError("La sala seleccionada ya no existe.")
+        sala_id = int(sala["id_sala"])
+        _sync_all_function_seats(connection, sala_id)
+        rows = connection.execute(
+            """
+            SELECT f.id_funcion, f.fecha, f.hora_inicio, f.hora_fin, f.estado, p.titulo,
+                   COALESCE(SUM(CASE WHEN fa.estado = 'OCUPADO' THEN 1 ELSE 0 END), 0) AS ocupados
+            FROM funciones f
+            JOIN peliculas p ON p.id_pelicula = f.id_pelicula
+            LEFT JOIN funcion_asientos fa ON fa.id_funcion = f.id_funcion
+            WHERE f.id_sala = ?
+            GROUP BY f.id_funcion
+            ORDER BY f.fecha ASC, f.hora_inicio ASC, f.id_funcion ASC
+            """,
+            (sala_id,),
+        ).fetchall()
+        connection.commit()
+        return [
+            {
+                "id_funcion": int(row["id_funcion"]),
+                "pelicula": str(row["titulo"]),
+                "fecha": str(row["fecha"]),
+                "hora_inicio": str(row["hora_inicio"]),
+                "hora_fin": str(row["hora_fin"]),
+                "estado": str(row["estado"]),
+                "ocupados": int(row["ocupados"]),
+            }
+            for row in rows
+        ]
+
+
+def add_function(store: dict[str, Any], room_id: str, funcion: dict[str, Any]) -> int:
+    path = store[STORE_PATH]
+    pelicula, fecha, hora_inicio, hora_fin = _validate_function_input(funcion)
+    try:
+        with _connect(path) as connection:
+            sala = _sala_row_by_codigo(connection, room_id)
+            if sala is None:
+                raise ValueError("La sala seleccionada ya no existe.")
+            sala_id = int(sala["id_sala"])
+            pelicula_id = _ensure_pelicula(connection, pelicula)
+            cursor = connection.execute(
+                """
+                INSERT INTO funciones
+                    (fecha, hora_inicio, hora_fin, estado, id_sala, id_pelicula, id_funcion_origen)
+                VALUES (?, ?, ?, 'PROGRAMADA', ?, ?, NULL)
+                """,
+                (fecha, hora_inicio, hora_fin, sala_id, pelicula_id),
+            )
+            function_id = int(cursor.lastrowid)
+            connection.execute(
+                """
+                INSERT INTO funcion_asientos (id_funcion, id_asiento, estado, ticket)
+                SELECT ?, a.id_asiento, 'DISPONIBLE', NULL
+                FROM asientos a
+                JOIN filas f ON f.id_fila = a.id_fila
+                WHERE f.id_sala = ?
+                ORDER BY f.id_fila, a.numero
+                """,
+                (function_id, sala_id),
+            )
+            return function_id
+    except sqlite3.Error as error:
+        raise OSError(f"No se pudieron guardar los datos en '{path}': {error}") from error
+
+
+def update_function(store: dict[str, Any], function_id: int, funcion: dict[str, Any]) -> None:
+    path = store[STORE_PATH]
+    pelicula, fecha, hora_inicio, hora_fin = _validate_function_input(funcion)
+    try:
+        with _connect(path) as connection:
+            existing = connection.execute(
+                "SELECT id_funcion, id_sala FROM funciones WHERE id_funcion = ?",
+                (function_id,),
+            ).fetchone()
+            if existing is None:
+                raise ValueError("La función seleccionada ya no existe.")
+            pelicula_id = _ensure_pelicula(connection, pelicula)
+            estado = str(funcion.get("estado", "PROGRAMADA")).strip() or "PROGRAMADA"
+            if estado not in {"PROGRAMADA", "FINALIZADA", "CANCELADA"}:
+                raise ValueError("El estado de la función no es válido.")
+            connection.execute(
+                """
+                UPDATE funciones
+                SET fecha = ?, hora_inicio = ?, hora_fin = ?, estado = ?, id_pelicula = ?
+                WHERE id_funcion = ?
+                """,
+                (fecha, hora_inicio, hora_fin, estado, pelicula_id, function_id),
+            )
+    except sqlite3.Error as error:
+        raise OSError(f"No se pudieron guardar los datos en '{path}': {error}") from error
+
+
+def delete_function(store: dict[str, Any], function_id: int) -> None:
+    path = store[STORE_PATH]
+    try:
+        with _connect(path) as connection:
+            existing = connection.execute(
+                "SELECT id_funcion FROM funciones WHERE id_funcion = ?",
+                (function_id,),
+            ).fetchone()
+            if existing is None:
+                raise ValueError("La función seleccionada ya no existe.")
+            occupied = connection.execute(
+                """
+                SELECT COUNT(*) AS total
+                FROM funcion_asientos
+                WHERE id_funcion = ? AND estado = 'OCUPADO'
+                """,
+                (function_id,),
+            ).fetchone()["total"]
+            if int(occupied) > 0:
+                raise ValueError(
+                    "No se puede eliminar una función que tiene reservas. "
+                    "Libera o gestiona las reservas antes de continuar."
+                )
+            connection.execute("DELETE FROM funciones WHERE id_funcion = ?", (function_id,))
+    except sqlite3.Error as error:
+        raise OSError(f"No se pudieron guardar los datos en '{path}': {error}") from error
+
+
+def _validate_room_input(nombre: str, filas_asientos: list[int] | None = None) -> list[int]:
     if not isinstance(nombre, str) or not nombre.strip():
         raise ValueError("El nombre de la sala es obligatorio.")
-    if not isinstance(pelicula, str) or not pelicula.strip():
-        raise ValueError("La película es obligatoria.")
     if filas_asientos is None:
         return []
     if not isinstance(filas_asientos, list) or not filas_asientos:
@@ -377,19 +521,18 @@ def _normalize_layout_input(room: dict[str, Any]) -> list[int]:
 def add_room(store: dict[str, Any], room: dict[str, Any]) -> None:
     codigo = str(room.get("id", "")).strip()
     nombre = str(room.get("nombre", "")).strip()
-    pelicula = str(room.get("pelicula", "")).strip()
     path = store[STORE_PATH]
     try:
         if not codigo:
-            raise ValueError("El c?digo de la sala es obligatorio.")
-        filas_asientos = _validate_room_input(nombre, pelicula, _normalize_layout_input(room))
+            raise ValueError("El código de la sala es obligatorio.")
+        filas_asientos = _validate_room_input(nombre, _normalize_layout_input(room))
         with _connect(path) as connection:
             existing = connection.execute(
                 "SELECT 1 FROM salas WHERE codigo = ?", (codigo,)
             ).fetchone()
             if existing:
-                raise ValueError(f"El ID de sala '{codigo}' est? duplicado.")
-            _create_room(connection, codigo, nombre, pelicula, filas_asientos)
+                raise ValueError(f"El ID de sala '{codigo}' está duplicado.")
+            _create_room(connection, codigo, nombre, filas_asientos)
     except ValueError as error:
         raise OSError(f"No se pudieron guardar los datos en '{path}': {error}") from error
     except sqlite3.Error as error:
@@ -417,22 +560,37 @@ def _asiento_id_for_position(
     return int(seat_row["id_asiento"]) if seat_row else None
 
 
+def _get_function_in_room(
+    connection: sqlite3.Connection, room_id: str, function_id: int | None
+) -> tuple[int, int]:
+    sala = _sala_row_by_codigo(connection, room_id)
+    if sala is None:
+        raise ValueError("La sala seleccionada ya no existe.")
+    sala_id = int(sala["id_sala"])
+    if function_id is None:
+        raise ValueError("Selecciona una función para continuar.")
+    func = connection.execute(
+        "SELECT id_funcion, id_sala FROM funciones WHERE id_funcion = ?",
+        (function_id,),
+    ).fetchone()
+    if func is None or int(func["id_sala"]) != sala_id:
+        raise ValueError("La función seleccionada no existe en esta sala.")
+    _sync_function_seats(connection, int(func["id_funcion"]), sala_id)
+    return sala_id, int(func["id_funcion"])
+
+
 def update_room(store: dict[str, Any], room_id: str, changes: dict[str, Any]) -> None:
     path = store[STORE_PATH]
     try:
         with _connect(path) as connection:
-            sala = connection.execute(
-                "SELECT id_sala, codigo FROM salas WHERE codigo = ?",
-                (room_id,),
-            ).fetchone()
+            sala = _sala_row_by_codigo(connection, room_id)
             if sala is None:
                 raise ValueError("La sala seleccionada ya no existe.")
             sala_id = int(sala["id_sala"])
             current_layout = _layout(connection, sala_id)
             current_by_id = {row["id_fila"]: row for row in current_layout}
 
-            nombre = str(changes.get("nombre", "")).strip()
-            pelicula = str(changes.get("pelicula", "")).strip()
+            nombre = str(changes.get("nombre", sala["nombre"])).strip()
 
             if "filas_config" in changes and changes["filas_config"] is not None:
                 raw_specs = changes["filas_config"]
@@ -459,7 +617,7 @@ def update_room(store: dict[str, Any], room_id: str, changes: dict[str, Any]) ->
             seen_ids: set[int] = set()
             for spec in raw_specs:
                 if not isinstance(spec, dict):
-                    raise ValueError("La configuraci?n de filas no es v?lida.")
+                    raise ValueError("La configuración de filas no es válida.")
                 raw_id = spec.get("id_fila")
                 fila_id = int(raw_id) if raw_id is not None else None
                 asientos = spec.get("asientos")
@@ -475,20 +633,17 @@ def update_room(store: dict[str, Any], room_id: str, changes: dict[str, Any]) ->
                     if fila_id not in current_by_id:
                         raise ValueError("La fila seleccionada no existe en la sala.")
                     if fila_id in seen_ids:
-                        raise ValueError("La configuraci?n de filas no es v?lida.")
+                        raise ValueError("La configuración de filas no es válida.")
                     seen_ids.add(fila_id)
                 target_specs.append({"id_fila": fila_id, "asientos": asientos})
 
-            _validate_room_input(nombre, pelicula, [int(s["asientos"]) for s in target_specs])
-
-            pelicula_id = _ensure_pelicula(connection, pelicula)
-            function_id = _ensure_active_function(connection, sala_id, pelicula_id)
+            _validate_room_input(nombre, [int(s["asientos"]) for s in target_specs])
 
             target_ids = {
                 int(spec["id_fila"]) for spec in target_specs if spec["id_fila"] is not None
             }
 
-            # Block removing rows that have occupied seats.
+            # Block removing rows that have occupied seats in any function of the sala.
             for row in current_layout:
                 if row["id_fila"] in target_ids:
                     continue
@@ -497,17 +652,18 @@ def update_room(store: dict[str, Any], room_id: str, changes: dict[str, Any]) ->
                     SELECT COUNT(*) AS total
                     FROM funcion_asientos fa
                     JOIN asientos a ON a.id_asiento = fa.id_asiento
-                    WHERE fa.id_funcion = ? AND fa.estado = 'OCUPADO' AND a.id_fila = ?
+                    JOIN funciones f ON f.id_funcion = fa.id_funcion
+                    WHERE f.id_sala = ? AND fa.estado = 'OCUPADO' AND a.id_fila = ?
                     """,
-                    (function_id, int(row["id_fila"])),
+                    (sala_id, int(row["id_fila"])),
                 ).fetchone()["total"]
                 if int(occupied) > 0:
                     raise ValueError(
-                        "No se puede quitar una fila que tiene asientos reservados. "
-                        "Libera esas reservas antes de continuar."
+                        "No se puede quitar una fila que tiene asientos reservados "
+                        "en alguna función. Libera esas reservas antes de continuar."
                     )
 
-            # Block reducing seats in a row when affected seats are occupied.
+            # Block reducing seats in a row when affected seats are occupied in any function.
             for spec in target_specs:
                 fila_id = spec["id_fila"]
                 if fila_id is None:
@@ -520,25 +676,22 @@ def update_room(store: dict[str, Any], room_id: str, changes: dict[str, Any]) ->
                         SELECT COUNT(*) AS total
                         FROM funcion_asientos fa
                         JOIN asientos a ON a.id_asiento = fa.id_asiento
-                        WHERE fa.id_funcion = ? AND fa.estado = 'OCUPADO'
+                        JOIN funciones f ON f.id_funcion = fa.id_funcion
+                        WHERE f.id_sala = ? AND fa.estado = 'OCUPADO'
                           AND a.id_fila = ? AND a.numero > ?
                         """,
-                        (function_id, int(fila_id), new_count),
+                        (sala_id, int(fila_id), new_count),
                     ).fetchone()["total"]
                     if int(occupied) > 0:
                         raise ValueError(
                             "No se puede reducir la cantidad de asientos porque hay "
-                            "reservas en los asientos que quedar?an fuera. "
+                            "reservas en los asientos que quedarían fuera en alguna función. "
                             "Libera esas reservas antes de continuar."
                         )
 
             connection.execute(
                 "UPDATE salas SET nombre = ? WHERE id_sala = ?",
                 (nombre, sala_id),
-            )
-            connection.execute(
-                "UPDATE funciones SET id_pelicula = ? WHERE id_funcion = ?",
-                (pelicula_id, function_id),
             )
 
             # Remove rows not present in target.
@@ -582,7 +735,7 @@ def update_room(store: dict[str, Any], room_id: str, changes: dict[str, Any]) ->
                             (fila_id, new_count),
                         )
 
-            _sync_function_seats(connection, function_id, sala_id)
+            _sync_all_function_seats(connection, sala_id)
     except sqlite3.Error as error:
         raise OSError(f"No se pudieron guardar los datos en '{path}': {error}") from error
 
@@ -590,30 +743,14 @@ def update_room(store: dict[str, Any], room_id: str, changes: dict[str, Any]) ->
 def set_reservation(
     store: dict[str, Any],
     room_id: str,
+    function_id: int | None,
     position: str,
     reservation: dict[str, str] | None,
 ) -> None:
     path = store[STORE_PATH]
     try:
         with _connect(path) as connection:
-            sala = connection.execute(
-                "SELECT id_sala FROM salas WHERE codigo = ?", (room_id,)
-            ).fetchone()
-            if sala is None:
-                raise ValueError("La sala seleccionada ya no existe.")
-            sala_id = int(sala["id_sala"])
-            function_id = _ensure_active_function(
-                connection, sala_id, _ensure_pelicula(connection, DEFAULT_MOVIE)
-            )
-            # ensure function has correct pelicula context if exists
-            current = connection.execute(
-                "SELECT id_pelicula FROM funciones WHERE id_funcion = ?",
-                (function_id,),
-            ).fetchone()
-            if current is not None:
-                _ensure_active_function(connection, sala_id, int(current["id_pelicula"]))
-                function_id = _active_function_id(connection, sala_id) or function_id
-            _sync_function_seats(connection, function_id, sala_id)
+            sala_id, fid = _get_function_in_room(connection, room_id, function_id)
             asiento_id = _asiento_id_for_position(connection, sala_id, position)
             if asiento_id is None:
                 raise ValueError(f"La reserva '{position}' está fuera de los límites de la sala.")
@@ -624,19 +761,32 @@ def set_reservation(
                     SET estado = 'DISPONIBLE', ticket = NULL
                     WHERE id_funcion = ? AND id_asiento = ?
                     """,
-                    (function_id, asiento_id),
+                    (fid, asiento_id),
                 )
             else:
                 ticket = str(reservation.get("ticket", "")).strip()
                 if not ticket:
                     raise ValueError(f"La reserva '{position}' no tiene un ticket válido.")
+                duplicate = connection.execute(
+                    """
+                    SELECT 1
+                    FROM funcion_asientos
+                    WHERE id_funcion = ? AND estado = 'OCUPADO' AND ticket = ? AND id_asiento != ?
+                    """,
+                    (fid, ticket, asiento_id),
+                ).fetchone()
+                if duplicate is not None:
+                    raise ValueError(
+                        f"El número de entrada '{ticket}' ya está asignado "
+                        "a otro asiento de la función."
+                    )
                 connection.execute(
                     """
                     UPDATE funcion_asientos
                     SET estado = 'OCUPADO', ticket = ?
                     WHERE id_funcion = ? AND id_asiento = ?
                     """,
-                    (ticket, function_id, asiento_id),
+                    (ticket, fid, asiento_id),
                 )
     except sqlite3.Error as error:
         raise OSError(f"No se pudieron guardar los datos en '{path}': {error}") from error
@@ -645,23 +795,13 @@ def set_reservation(
 def set_reservations(
     store: dict[str, Any],
     room_id: str,
+    function_id: int | None,
     reservations: dict[str, dict[str, str]],
 ) -> None:
     path = store[STORE_PATH]
     try:
         with _connect(path) as connection:
-            sala = connection.execute(
-                "SELECT id_sala FROM salas WHERE codigo = ?", (room_id,)
-            ).fetchone()
-            if sala is None:
-                raise ValueError("La sala seleccionada ya no existe.")
-            sala_id = int(sala["id_sala"])
-            function_id = _active_function_id(connection, sala_id)
-            if function_id is None:
-                function_id = _ensure_active_function(
-                    connection, sala_id, _ensure_pelicula(connection, DEFAULT_MOVIE)
-                )
-            _sync_function_seats(connection, function_id, sala_id)
+            sala_id, fid = _get_function_in_room(connection, room_id, function_id)
 
             resolved = []
             for position, reservation in reservations.items():
@@ -675,13 +815,30 @@ def set_reservations(
                     raise ValueError(f"La reserva '{position}' no tiene un ticket válido.")
                 resolved.append((position, asiento_id, ticket))
 
-            for position, asiento_id, _ in resolved:
+            tickets = [ticket for _, _, ticket in resolved]
+            if len(set(tickets)) != len(tickets):
+                raise ValueError("Cada asiento debe tener un número de entrada distinto.")
+
+            for position, asiento_id, ticket in resolved:
                 row = connection.execute(
                     "SELECT estado FROM funcion_asientos WHERE id_funcion = ? AND id_asiento = ?",
-                    (function_id, asiento_id),
+                    (fid, asiento_id),
                 ).fetchone()
                 if row is not None and row["estado"] == "OCUPADO":
                     raise ValueError(f"El asiento '{position}' ya está reservado.")
+                duplicate = connection.execute(
+                    """
+                    SELECT 1
+                    FROM funcion_asientos
+                    WHERE id_funcion = ? AND estado = 'OCUPADO' AND ticket = ?
+                    """,
+                    (fid, ticket),
+                ).fetchone()
+                if duplicate is not None:
+                    raise ValueError(
+                        f"El número de entrada '{ticket}' ya está asignado "
+                        "a otro asiento de la función."
+                    )
 
             for _, asiento_id, ticket in resolved:
                 connection.execute(
@@ -690,36 +847,24 @@ def set_reservations(
                     SET estado = 'OCUPADO', ticket = ?
                     WHERE id_funcion = ? AND id_asiento = ?
                     """,
-                    (ticket, function_id, asiento_id),
+                    (ticket, fid, asiento_id),
                 )
     except sqlite3.Error as error:
         raise OSError(f"No se pudieron guardar los datos en '{path}': {error}") from error
 
 
-def clear_room_reservations(store: dict[str, Any], room_id: str) -> int:
+def clear_room_reservations(store: dict[str, Any], room_id: str, function_id: int | None) -> int:
     path = store[STORE_PATH]
     try:
         with _connect(path) as connection:
-            sala = connection.execute(
-                "SELECT id_sala FROM salas WHERE codigo = ?",
-                (room_id,),
-            ).fetchone()
-            if sala is None:
-                raise ValueError("La sala seleccionada ya no existe.")
-            sala_id = int(sala["id_sala"])
-            function_id = _active_function_id(connection, sala_id)
-            if function_id is None:
-                function_id = _ensure_active_function(
-                    connection, sala_id, _ensure_pelicula(connection, DEFAULT_MOVIE)
-                )
-            _sync_function_seats(connection, function_id, sala_id)
+            _, fid = _get_function_in_room(connection, room_id, function_id)
             count_row = connection.execute(
                 """
                 SELECT COUNT(*) AS total
                 FROM funcion_asientos
                 WHERE id_funcion = ? AND estado = 'OCUPADO'
                 """,
-                (function_id,),
+                (fid,),
             ).fetchone()
             cleared = int(count_row["total"]) if count_row else 0
             connection.execute(
@@ -728,7 +873,7 @@ def clear_room_reservations(store: dict[str, Any], room_id: str) -> int:
                 SET estado = 'DISPONIBLE', ticket = NULL
                 WHERE id_funcion = ? AND estado = 'OCUPADO'
                 """,
-                (function_id,),
+                (fid,),
             )
             return cleared
     except sqlite3.Error as error:

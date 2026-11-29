@@ -8,17 +8,64 @@ from tkinter import messagebox, ttk
 from .data_store import (
     MAX_ASIENTOS_POR_FILA,
     MAX_FILAS,
+    add_function,
     clear_room_reservations,
     create_store,
+    delete_function,
     get_room,
+    list_functions,
     list_rooms,
     set_reservation,
     set_reservations,
+    update_function,
     update_room,
 )
 from .data_store import (
     add_room as save_room,
 )
+
+
+def row_letter(index: int) -> str:
+    letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    if index < 26:
+        return letters[index]
+    return letters[index // 26 - 1] + letters[index % 26]
+
+
+def seat_label(row_index: int, seat_index: int) -> str:
+    return f"{row_letter(row_index)}{seat_index + 1}"
+
+
+def get_room_view(app, function_id=None):
+    if not app.get("active_room_id"):
+        return None
+    fid = app.get("active_function_id") if function_id is None else function_id
+    return get_room(app["store"], app["active_room_id"], fid)
+
+
+def get_selected_function(app, room=None):
+    room = room or get_room_view(app)
+    if not room:
+        return None
+    return room.get("funcion")
+
+
+def format_function_label(funcion):
+    if not funcion:
+        return "Sin función seleccionada"
+    return (
+        f"{funcion.get('fecha', '')} {funcion.get('hora_inicio', '')}-{funcion.get('hora_fin', '')}"
+        f" · {funcion.get('pelicula', '')} ({funcion.get('estado', '')})"
+    )
+
+
+def function_display_text(funcion):
+    if not funcion:
+        return "Sin función seleccionada"
+    return (
+        f"{funcion.get('pelicula', '')} · {funcion.get('fecha', '')} "
+        f"{funcion.get('hora_inicio', '')}-{funcion.get('hora_fin', '')}"
+    )
 
 COLORS = {
     "background": "#111116",
@@ -65,6 +112,7 @@ def create_app(root, data_path=None):
         return app
     rooms = list_rooms(app["store"])
     app["active_room_id"] = rooms[0]["id"] if rooms else None
+    app["active_function_id"] = None
     app["room_ids_by_label"] = {}
     app["selected_seats"] = set()
     app["current_view"] = "asientos"
@@ -243,6 +291,7 @@ def build_ui(app):
     for key, title in (
         ("asientos", "Asientos"),
         ("reservas", "Reservas"),
+        ("funciones", "Funciones"),
         ("actividad", "Actividad"),
     ):
         button = tk.Button(
@@ -284,6 +333,7 @@ def build_ui(app):
     build_room_overview(app)
     build_seat_view(app)
     build_reservations_view(app)
+    build_functions_view(app)
     build_activity_view(app)
     app["footer"] = tk.Frame(
         app["root"],
@@ -412,20 +462,36 @@ def draw_poster(app, _event=None):
     app["poster"].create_rectangle(
         0, 78, width, height, fill="#0b1018", stipple="gray50", outline=""
     )
-    room = get_room(app["store"], app["active_room_id"]) if app["active_room_id"] else None
-    movie = room["pelicula"] if room else "Sin película asignada"
-    room_name = room["nombre"] if room else "Agrega una sala para comenzar"
+    room = get_room_view(app)
+    funcion = get_selected_function(app, room)
+    if not room:
+        title = "Agrega una sala para comenzar"
+        subtitle = "Sin sala seleccionada"
+        badge = "SIN SALA"
+    elif not funcion:
+        title = "Sin función seleccionada"
+        subtitle = f"{room['nombre']}  ·  Crea una función en Funciones"
+        badge = "SIN FUNCIÓN"
+    else:
+        title = funcion.get("pelicula", "")
+        subtitle = (
+            f"{room['nombre']}  ·  {funcion.get('fecha', '')} "
+            f"{funcion.get('hora_inicio', '')}-"
+            f"{funcion.get('hora_fin', '')}  ·  "
+            f"{funcion.get('estado', '')}"
+        )
+        badge = "FUNCIÓN ACTIVA"
     app["poster"].create_text(
-        14, 18, anchor="nw", text="EN CARTELERA", fill="#c6bfdc", font=("Segoe UI", 7, "bold")
+        14, 18, anchor="nw", text=badge, fill="#c6bfdc", font=("Segoe UI", 7, "bold")
     )
     app["poster"].create_text(
-        14, 78, anchor="sw", text=movie, fill="white", font=("Segoe UI", 17, "bold")
+        14, 78, anchor="sw", text=title, fill="white", font=("Segoe UI", 17, "bold")
     )
     app["poster"].create_text(
         14,
         99,
         anchor="nw",
-        text=f"{room_name}  ·  Función de hoy",
+        text=subtitle,
         fill="#c1c2cc",
         font=("Segoe UI", 8),
     )
@@ -433,19 +499,23 @@ def draw_poster(app, _event=None):
 
 def draw_availability(app, _event=None):
     app["availability_bar"].delete("all")
-    room = get_room(app["store"], app["active_room_id"]) if app["active_room_id"] else None
+    room = get_room_view(app)
     if room is None:
         return
-    width = app["availability_bar"].winfo_width()
-    total = int(room.get("total_asientos") or sum(r["asientos"] for r in room["filas_config"]))
-    occupied = len(room["reservas"])
+    width = max(app["availability_bar"].winfo_width(), 1)
+    total = int(
+        room.get("total_asientos")
+        or sum(r["asientos"] for r in room.get("filas_config", []))
+    )
+    occupied = len(room["reservas"]) if room.get("funcion") else 0
     occupied_width = width * occupied / total if total else 0
     app["availability_bar"].create_rectangle(
-        0, 0, width - occupied_width, 5, fill=COLORS["green"], outline=""
+        0, 0, max(width - occupied_width, 0), 5, fill=COLORS["green"], outline=""
     )
-    app["availability_bar"].create_rectangle(
-        width - occupied_width, 0, width, 5, fill=COLORS["red"], outline=""
-    )
+    if occupied_width > 0:
+        app["availability_bar"].create_rectangle(
+            width - occupied_width, 0, width, 5, fill=COLORS["red"], outline=""
+        )
 
 
 def build_seat_view(app):
@@ -591,15 +661,14 @@ def build_reservations_view(app):
     card.grid(row=1, column=0, sticky="nsew")
     card.columnconfigure(0, weight=1)
     card.rowconfigure(0, weight=1)
-    columns = ("fila", "asiento", "ticket", "sala")
+    columns = ("ubicacion", "ticket", "sala")
     app["reservations_table"] = ttk.Treeview(
         card, columns=columns, show="headings", style="Dark.Treeview"
     )
     for column, title, width in (
-        ("fila", "FILA", 90),
-        ("asiento", "ASIENTO", 100),
+        ("ubicacion", "ASIENTO", 120),
         ("ticket", "NÚMERO DE ENTRADA", 220),
-        ("sala", "SALA", 220),
+        ("sala", "SALA", 240),
     ):
         app["reservations_table"].heading(column, text=title)
         app["reservations_table"].column(column, width=width, anchor="w")
@@ -613,6 +682,300 @@ def build_reservations_view(app):
     scroll.grid(row=0, column=1, sticky="ns")
     app["reservations_table"].configure(yscrollcommand=scroll.set)
     app["reservations_table"].bind("<Double-1>", lambda *_args: release_from_table(app, *_args))
+
+
+def build_functions_view(app):
+    app["functions_view"] = tk.Frame(app["content"], bg=COLORS["background"])
+    app["functions_view"].grid(row=0, column=1, sticky="nsew")
+    app["functions_view"].columnconfigure(0, weight=1)
+    app["functions_view"].rowconfigure(1, weight=1)
+    heading = tk.Frame(app["functions_view"], bg=COLORS["background"])
+    heading.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+    left = tk.Frame(heading, bg=COLORS["background"])
+    left.pack(side="left", fill="x", expand=True)
+    label(app, left, "Funciones", size=17, bold=True, bg=COLORS["background"]).pack(anchor="w")
+    app["functions_subtitle"] = label(
+        app,
+        left,
+        "Gestiona las funciones futuras de la sala seleccionada.",
+        size=9,
+        color=COLORS["muted"],
+        bg=COLORS["background"],
+    )
+    app["functions_subtitle"].pack(anchor="w", pady=(3, 0))
+    actions = tk.Frame(heading, bg=COLORS["background"])
+    actions.pack(side="right")
+    button(
+        app, actions, "＋  Crear función", lambda: add_function_action(app), primary=True
+    ).pack(side="left")
+
+    card = card_panel(app, app["functions_view"], padding=10)
+    card.grid(row=1, column=0, sticky="nsew")
+    card.columnconfigure(0, weight=1)
+    card.rowconfigure(0, weight=1)
+    columns = ("fecha", "inicio", "fin", "pelicula", "estado", "ocupados")
+    app["functions_table"] = ttk.Treeview(
+        card, columns=columns, show="headings", style="Dark.Treeview"
+    )
+    for column, title, width in (
+        ("fecha", "FECHA", 110),
+        ("inicio", "INICIO", 90),
+        ("fin", "FIN", 90),
+        ("pelicula", "PELÍCULA", 260),
+        ("estado", "ESTADO", 120),
+        ("ocupados", "OCUPADOS", 90),
+    ):
+        app["functions_table"].heading(column, text=title)
+        app["functions_table"].column(column, width=width, anchor="w")
+    app["functions_table"].grid(row=0, column=0, sticky="nsew")
+    scroll = ttk.Scrollbar(
+        card,
+        orient="vertical",
+        command=app["functions_table"].yview,
+        style="Dark.Vertical.TScrollbar",
+    )
+    scroll.grid(row=0, column=1, sticky="ns")
+    app["functions_table"].configure(yscrollcommand=scroll.set)
+    app["functions_table"].bind("<<TreeviewSelect>>", lambda *_args: on_function_selected(app))
+    app["functions_table"].bind("<Double-1>", lambda *_args: edit_function_action(app))
+
+    footer = tk.Frame(card, bg=COLORS["surface"])
+    footer.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+    app["function_status_label"] = label(
+        app,
+        footer,
+        "",
+        size=9,
+        color=COLORS["muted"],
+        bg=COLORS["surface"],
+    )
+    app["function_status_label"].pack(side="left")
+    buttons = tk.Frame(footer, bg=COLORS["surface"])
+    buttons.pack(side="right")
+    app["edit_function_button"] = button(
+        app, buttons, "Editar", lambda: edit_function_action(app), compact=True
+    )
+    app["edit_function_button"].pack(side="left", padx=(0, 8))
+    app["delete_function_button"] = button(
+        app, buttons, "Eliminar", lambda: delete_function_action(app), danger=True, compact=True
+    )
+    app["delete_function_button"].pack(side="left")
+
+
+def refresh_functions(app):
+    if "functions_table" not in app:
+        return
+    for item in app["functions_table"].get_children():
+        app["functions_table"].delete(item)
+    room_id = app.get("active_room_id")
+    if not room_id:
+        app["function_status_label"].configure(text="Selecciona una sala.")
+        return
+    try:
+        functions = list_functions(app["store"], room_id)
+    except (OSError, ValueError) as error:
+        messagebox.showerror("Error al cargar funciones", str(error), parent=app["root"])
+        functions = []
+    for funcion in functions:
+        app["functions_table"].insert(
+            "",
+            tk.END,
+            iid=str(funcion["id_funcion"]),
+            values=(
+                funcion["fecha"],
+                funcion["hora_inicio"],
+                funcion["hora_fin"],
+                funcion["pelicula"],
+                funcion["estado"],
+                funcion["ocupados"],
+            ),
+        )
+    if app.get("active_function_id"):
+        iid = str(app["active_function_id"])
+        if iid in app["functions_table"].get_children(""):
+            app["functions_table"].selection_set(iid)
+            app["functions_table"].see(iid)
+    app["function_status_label"].configure(
+        text=(
+            f"Función activa: {format_function_label(get_selected_function(app))}"
+            if app.get("active_function_id")
+            else "No hay una función seleccionada. Crea una función para gestionar reservas."
+        )
+    )
+
+
+def ensure_active_function_for_room(app):
+    room_id = app.get("active_room_id")
+    if not room_id:
+        app["active_function_id"] = None
+        return
+    try:
+        functions = list_functions(app["store"], room_id)
+    except (OSError, ValueError):
+        functions = []
+    ids = [f["id_funcion"] for f in functions]
+    if app.get("active_function_id") in ids:
+        return
+    app["active_function_id"] = ids[0] if ids else None
+
+
+def on_function_selected(app):
+    selection = app["functions_table"].selection()
+    if not selection:
+        return
+    app["active_function_id"] = int(selection[0])
+    app["selected_seats"].clear()
+    if "function_status_label" in app:
+        app["function_status_label"].configure(
+            text=f"Función activa: {format_function_label(get_selected_function(app))}"
+        )
+    render_room(app)
+    refresh_reservations(app)
+    draw_poster(app)
+
+
+def function_dialog(app, title, funcion=None):
+    dialog = tk.Toplevel(app["root"])
+    dialog.title(title)
+    dialog.configure(bg=COLORS["background"])
+    dialog.transient(app["root"])
+    dialog.resizable(False, False)
+    dialog.grab_set()
+    frame = ttk.Frame(dialog, padding=16)
+    frame.pack(fill="both", expand=True)
+    frame.columnconfigure(1, weight=1)
+    fields = [
+        ("Película", "pelicula", funcion.get("pelicula", "") if funcion else ""),
+        ("Fecha (AAAA-MM-DD)", "fecha", funcion.get("fecha", "") if funcion else ""),
+        (
+            "Hora de inicio (HH:MM)",
+            "hora_inicio",
+            funcion.get("hora_inicio", "") if funcion else "",
+        ),
+        ("Hora de fin (HH:MM)", "hora_fin", funcion.get("hora_fin", "") if funcion else ""),
+    ]
+    entries = {}
+    for index, (label_text, key, value) in enumerate(fields):
+        ttk.Label(frame, text=label_text).grid(
+            row=index, column=0, sticky="w", pady=6, padx=(0, 10)
+        )
+        entry = ttk.Entry(frame, width=34)
+        entry.grid(row=index, column=1, sticky="ew", pady=6)
+        entry.insert(0, str(value))
+        entries[key] = entry
+    ttk.Label(
+        frame,
+        text="La distribución de asientos se toma de la sala y se comparte entre funciones.",
+        foreground=COLORS["muted"],
+    ).grid(row=len(fields), column=0, columnspan=2, sticky="w", pady=(10, 0))
+    result = {"value": None}
+
+    def submit():
+        value = {key: entry.get().strip() for key, entry in entries.items()}
+        if not all(value.values()):
+            messagebox.showwarning(
+                "Datos obligatorios",
+                "Completa película, fecha, hora de inicio y hora de fin.",
+                parent=dialog,
+            )
+            return
+        result["value"] = value
+        dialog.destroy()
+
+    footer = ttk.Frame(frame)
+    footer.grid(row=len(fields) + 1, column=0, columnspan=2, sticky="e", pady=(14, 0))
+    ttk.Button(footer, text="Cancelar", command=dialog.destroy).pack(side="left", padx=4)
+    ttk.Button(footer, text="Guardar", command=submit).pack(side="left", padx=4)
+    dialog.bind("<Return>", lambda _event: submit())
+    dialog.bind("<Escape>", lambda _event: dialog.destroy())
+    entries["pelicula"].focus_set()
+    app["root"].wait_window(dialog)
+    return result["value"]
+
+
+def add_function_action(app):
+    room_id = app.get("active_room_id")
+    if not room_id:
+        messagebox.showinfo("Crear función", "Primero selecciona una sala.", parent=app["root"])
+        return
+    values = function_dialog(app, "Crear función")
+    if values is None:
+        return
+    try:
+        function_id = add_function(app["store"], room_id, values)
+    except (OSError, ValueError) as error:
+        messagebox.showerror("Error al crear función", str(error), parent=app["root"])
+        return
+    app["active_function_id"] = function_id
+    app["selected_seats"].clear()
+    record_activity(
+        app,
+        f"Función creada · {values['pelicula']} · {values['fecha']} {values['hora_inicio']}",
+    )
+    refresh_functions(app)
+    render_room(app)
+    refresh_reservations(app)
+    draw_poster(app)
+
+
+def edit_function_action(app):
+    if not app.get("active_function_id"):
+        messagebox.showinfo("Editar función", "Selecciona una función.", parent=app["root"])
+        return
+    funcion = get_selected_function(app)
+    if not funcion:
+        return
+    values = function_dialog(app, "Editar función", funcion)
+    if values is None:
+        return
+    try:
+        update_function(app["store"], app["active_function_id"], values)
+    except (OSError, ValueError) as error:
+        messagebox.showerror("Error al editar función", str(error), parent=app["root"])
+        return
+    record_activity(
+        app,
+        f"Función actualizada · {values['pelicula']} · {values['fecha']} {values['hora_inicio']}",
+    )
+    refresh_functions(app)
+    render_room(app)
+    refresh_reservations(app)
+    draw_poster(app)
+
+
+def delete_function_action(app):
+    if not app.get("active_function_id"):
+        messagebox.showinfo("Eliminar función", "Selecciona una función.", parent=app["root"])
+        return
+    funcion = get_selected_function(app)
+    if not funcion:
+        return
+    confirmed = messagebox.askyesno(
+        "Eliminar función",
+        f"¿Deseas eliminar la función '{funcion.get('pelicula', '')}' "
+        f"del {funcion.get('fecha', '')}?\n\n"
+        "Si tiene reservas ocupadas, no se podrá eliminar.",
+        parent=app["root"],
+    )
+    if not confirmed:
+        return
+    try:
+        delete_function(app["store"], app["active_function_id"])
+    except (OSError, ValueError) as error:
+        messagebox.showerror("No se pudo eliminar la función", str(error), parent=app["root"])
+        return
+    record_activity(
+        app,
+        f"Función eliminada · {funcion.get('pelicula', '')} · {funcion.get('fecha', '')}",
+    )
+    app["active_function_id"] = None
+    app["selected_seats"].clear()
+    ensure_active_function_for_room(app)
+    refresh_functions(app)
+    render_room(app)
+    refresh_reservations(app)
+    draw_poster(app)
+
 
 
 def build_activity_view(app):
@@ -665,22 +1028,26 @@ def show_view(app, view):
     for name, frame in (
         ("asientos", app["seat_view"]),
         ("reservas", app["reservations_view"]),
+        ("funciones", app["functions_view"]),
         ("actividad", app["activity_view"]),
     ):
         frame.grid_remove()
         button = app["nav_buttons"][name]
-        button.configure(
-            fg=COLORS["text"] if name == view else COLORS["muted"],
-            highlightthickness=0,
-            underline=0,
-        )
         if name == view:
             button.configure(fg=COLORS["purple_light"], highlightthickness=0, relief="flat")
+        else:
+            button.configure(
+                fg=COLORS["muted"], highlightthickness=0, underline=0, relief="flat"
+            )
         if name == view:
             frame.grid()
     app["overview"].grid()
     if view == "asientos":
         render_room(app)
+    elif view == "reservas":
+        refresh_reservations(app)
+    elif view == "funciones":
+        refresh_functions(app)
 
 
 def record_activity(app, text):
@@ -707,52 +1074,64 @@ def refresh_rooms(app):
         labels.append(label)
         app["room_ids_by_label"][label] = room["id"]
     app["room_combo"]["values"] = labels
-    if app["active_room_id"] and get_room(app["store"], app["active_room_id"]):
+    if app["active_room_id"] and get_room(app["store"], app["active_room_id"]) is not None:
         selected = next(
             (
                 label
                 for label, room_id in app["room_ids_by_label"].items()
                 if room_id == app["active_room_id"]
-            )
+            ),
+            "",
         )
-        app["room_combo"].set(selected)
+        if selected:
+            app["room_combo"].set(selected)
     elif labels:
         app["active_room_id"] = app["room_ids_by_label"][labels[0]]
         app["room_combo"].set(labels[0])
     else:
         app["active_room_id"] = None
+        app["active_function_id"] = None
         app["room_combo"].set("")
     app["room_count_label"].configure(text=f"{len(rooms):02d} SALA(S)")
+    ensure_active_function_for_room(app)
+    refresh_functions(app)
     refresh_reservations(app)
     render_room(app)
+    draw_poster(app)
 
 
 def refresh_reservations(app):
     for item in app["reservations_table"].get_children():
         app["reservations_table"].delete(item)
-    room = get_room(app["store"], app["active_room_id"]) if app["active_room_id"] else None
+    room = get_room_view(app)
     if room is None:
         return
-    for position, reservation in sorted(room["reservas"].items()):
+    for position, reservation in sorted(
+        room["reservas"].items(), key=lambda item: tuple(map(int, item[0].split("_")))
+    ):
         row, seat = map(int, position.split("_"))
         app["reservations_table"].insert(
             "",
             tk.END,
-            values=(f"F{row + 1}", f"C{seat + 1}", reservation["ticket"], room["nombre"]),
+            iid=position,
+            values=(seat_label(row, seat), reservation["ticket"], room["nombre"]),
         )
 
 
 def on_room_selected(app, _event=None):
     app["active_room_id"] = app["room_ids_by_label"].get(app["room_combo"].get())
+    app["active_function_id"] = None
     app["selected_seats"].clear()
+    ensure_active_function_for_room(app)
+    refresh_functions(app)
     render_room(app)
     refresh_reservations(app)
+    draw_poster(app)
 
 
 def _room_layout_payload(room):
     return {
         "nombre": room["nombre"],
-        "pelicula": room["pelicula"],
         "filas_config": [
             {"id_fila": row["id_fila"], "asientos": int(row["asientos"])}
             for row in room.get("filas_config", [])
@@ -767,7 +1146,6 @@ def _apply_room_layout_change(app, room, filas_config, activity=None):
             room["id"],
             {
                 "nombre": room["nombre"],
-                "pelicula": room["pelicula"],
                 "filas_config": filas_config,
             },
         )
@@ -788,14 +1166,14 @@ def add_seat_to_row(app, row_index):
         return
     if layout[row_index]["asientos"] >= MAX_ASIENTOS_POR_FILA:
         messagebox.showinfo(
-            "L?mite de asientos",
-            f"Cada fila permite como m?ximo {MAX_ASIENTOS_POR_FILA} asientos.",
+            "Límite de asientos",
+            f"Cada fila permite como máximo {MAX_ASIENTOS_POR_FILA} asientos.",
             parent=app["root"],
         )
         return
     layout[row_index]["asientos"] += 1
     _apply_room_layout_change(
-        app, room, layout, f"Asiento agregado en F{row_index + 1:02d} ? {room['nombre']}"
+        app, room, layout, f"Asiento agregado en fila {row_letter(row_index)} · {room['nombre']}"
     )
 
 
@@ -808,14 +1186,14 @@ def remove_seat_from_row(app, row_index):
         return
     if layout[row_index]["asientos"] <= 1:
         messagebox.showinfo(
-            "L?mite de asientos",
+            "Límite de asientos",
             "Cada fila debe tener al menos 1 asiento.",
             parent=app["root"],
         )
         return
     layout[row_index]["asientos"] -= 1
     _apply_room_layout_change(
-        app, room, layout, f"Asiento quitado en F{row_index + 1:02d} ? {room['nombre']}"
+        app, room, layout, f"Asiento quitado en fila {row_letter(row_index)} · {room['nombre']}"
     )
 
 
@@ -826,14 +1204,14 @@ def add_row_end(app):
     layout = _room_layout_payload(room)["filas_config"]
     if len(layout) >= MAX_FILAS:
         messagebox.showinfo(
-            "L?mite de filas",
-            f"La sala permite como m?ximo {MAX_FILAS} filas.",
+            "Límite de filas",
+            f"La sala permite como máximo {MAX_FILAS} filas.",
             parent=app["root"],
         )
         return
     default_seats = layout[-1]["asientos"] if layout else 8
     layout.append({"id_fila": None, "asientos": int(default_seats)})
-    _apply_room_layout_change(app, room, layout, f"Fila agregada ? {room['nombre']}")
+    _apply_room_layout_change(app, room, layout, f"Fila agregada · {room['nombre']}")
 
 
 def remove_row(app, row_index):
@@ -845,22 +1223,24 @@ def remove_row(app, row_index):
         return
     if len(layout) <= 1:
         messagebox.showinfo(
-            "L?mite de filas",
+            "Límite de filas",
             "La sala debe tener al menos una fila.",
             parent=app["root"],
         )
         return
     layout.pop(row_index)
     _apply_room_layout_change(
-        app, room, layout, f"Fila F{row_index + 1:02d} quitada ? {room['nombre']}"
+        app, room, layout, f"Fila {row_letter(row_index)} quitada · {room['nombre']}"
     )
 
 
 def render_room(app):
     for child in app["seat_grid"].winfo_children():
         child.destroy()
-    room = get_room(app["store"], app["active_room_id"]) if app["active_room_id"] else None
-    if room is None:
+    layout_room = get_room(app["store"], app["active_room_id"]) if app["active_room_id"] else None
+    room = get_room_view(app)
+    funcion = get_selected_function(app, room)
+    if layout_room is None:
         app["capacity_label"].configure(text="Sin sala")
         app["map_subtitle"].configure(text="Agrega una sala para administrar sus asientos.")
         app["dimensions_badge"].configure(text="SIN SALA")
@@ -869,32 +1249,48 @@ def render_room(app):
         draw_availability(app)
         return
 
-    filas_config = room.get("filas_config") or []
+    filas_config = layout_room.get("filas_config") or []
     seat_counts = [int(row["asientos"]) for row in filas_config]
-    total = int(room.get("total_asientos") or sum(seat_counts))
-    occupied = len(room["reservas"])
-    selected = 0
-    for row, seat in list(app["selected_seats"]):
+    total = int(layout_room.get("total_asientos") or sum(seat_counts))
+    reservas = (room or {}).get("reservas", {}) if funcion else {}
+    # keep selection only for seats that are still valid and free in current function
+    valid_selected = set()
+    for row, seat in list(app.get("selected_seats", set())):
         if row < len(seat_counts) and seat < seat_counts[row]:
-            if f"{row}_{seat}" not in room["reservas"]:
-                selected += 1
-    available = total - occupied
-    formato = "Formato est?ndar" if len(set(seat_counts)) <= 1 else "Formato variable"
-    app["capacity_label"].configure(text=f"{total} asientos  ?  {formato}")
-    app["map_subtitle"].configure(
-        text=(
-            f"{room['nombre']}  ?  Funci?n de hoy, 19:30  ?  "
-            "Usa +/? al final de cada fila para ajustar asientos"
+            if f"{row}_{seat}" not in reservas:
+                valid_selected.add((row, seat))
+    app["selected_seats"] = valid_selected
+    occupied = len(reservas)
+    selected = len(app["selected_seats"])
+    available = total - occupied if funcion else total
+    formato = "Formato estándar" if len(set(seat_counts)) <= 1 else "Formato variable"
+    app["capacity_label"].configure(text=f"{total} asientos  ·  {formato}")
+    if funcion:
+        subtitle = (
+            f"{layout_room['nombre']}  ·  {funcion.get('pelicula', '')}  ·  "
+            f"{funcion.get('fecha', '')} "
+            f"{funcion.get('hora_inicio', '')}-{funcion.get('hora_fin', '')}  ·  "
+            "Usa +/- para ajustar la distribución de la sala"
         )
-    )
+    else:
+        subtitle = (
+            f"{layout_room['nombre']}  ·  Sin función seleccionada. "
+            "Crea o selecciona una función en la pestaña Funciones para gestionar reservas."
+        )
+    app["map_subtitle"].configure(text=subtitle)
     if seat_counts and len(set(seat_counts)) == 1:
-        badge = f"{len(seat_counts)} FILAS  ?  {seat_counts[0]} ASIENTOS"
+        badge = f"{len(seat_counts)} FILAS  ·  {seat_counts[0]} ASIENTOS"
     elif seat_counts:
-        badge = f"{len(seat_counts)} FILAS  ?  {min(seat_counts)}-{max(seat_counts)} ASIENTOS"
+        badge = f"{len(seat_counts)} FILAS  ·  {min(seat_counts)}-{max(seat_counts)} ASIENTOS"
     else:
         badge = "SIN FILAS"
     app["dimensions_badge"].configure(text=badge)
-    update_metrics(app, available, selected, occupied)
+    update_metrics(
+        app,
+        available if funcion else total,
+        selected if funcion else 0,
+        occupied if funcion else 0,
+    )
     draw_poster(app)
 
     max_columns = max(seat_counts) if seat_counts else 0
@@ -902,7 +1298,7 @@ def render_room(app):
         row=0, column=0, padx=(0, 8)
     )
     for column in range(max_columns):
-        label(app, app["seat_grid"], f"C{column + 1:02d}", size=7, color=COLORS["muted"]).grid(
+        label(app, app["seat_grid"], str(column + 1), size=7, color=COLORS["muted"]).grid(
             row=0, column=column + 1, padx=4, pady=(0, 8)
         )
     label(app, app["seat_grid"], "AJUSTES", size=7, color=COLORS["muted"]).grid(
@@ -915,14 +1311,18 @@ def render_room(app):
         label(
             app,
             app["seat_grid"],
-            f"F{row_index + 1:02d}",
+            row_letter(row_index),
             size=8,
             color=COLORS["muted"],
         ).grid(row=row_index + 1, column=0, padx=(0, 8), pady=4, sticky="e")
         for seat in range(row_seats):
             position = f"{row_index}_{seat}"
-            reservation = room["reservas"].get(position)
-            is_selected = (row_index, seat) in app["selected_seats"] and not reservation
+            reservation = reservas.get(position)
+            is_selected = (
+                funcion is not None
+                and (row_index, seat) in app["selected_seats"]
+                and not reservation
+            )
             if reservation:
                 color = OCCUPIED_COLOR
                 foreground = "#ff8aa8"
@@ -934,7 +1334,7 @@ def render_room(app):
                 foreground = "#78e4c4"
             seat_button = tk.Button(
                 app["seat_grid"],
-                text=f"{seat + 1:02d}",
+                text=str(seat + 1),
                 width=4,
                 padx=2,
                 pady=5,
@@ -1012,19 +1412,24 @@ def render_room(app):
         sticky="w",
     )
 
-    app["selection_summary"].configure(
-        text=(
-            f"{selected} asiento(s) seleccionado(s)  ?  "
-            "el mismo n?mero de entrada se asignar? a todos"
+    if funcion:
+        summary = (
+            f"{selected} asiento(s) seleccionado(s)  ·  "
+            "se pedirá un número de entrada distinto para cada uno"
+            if selected
+            else "Selecciona uno o varios asientos disponibles"
         )
-        if selected
-        else "Selecciona uno o varios asientos disponibles",
-        fg=COLORS["blue"] if selected else COLORS["muted"],
-    )
-    app["reserve_button"].configure(state="normal" if selected else "disabled")
+        summary_color = COLORS["blue"] if selected else COLORS["muted"]
+    else:
+        summary = "Selecciona o crea una función en Funciones para gestionar reservas."
+        summary_color = COLORS["muted"]
+    app["selection_summary"].configure(text=summary, fg=summary_color)
+    app["reserve_button"].configure(state="normal" if (funcion and selected) else "disabled")
     app["clear_selection_button"].configure(state="normal" if selected else "disabled")
     if "clear_room_button" in app:
-        app["clear_room_button"].configure(state="normal" if occupied > 0 else "disabled")
+        app["clear_room_button"].configure(
+            state="normal" if (funcion and occupied > 0) else "disabled"
+        )
     app["seat_grid"].update_idletasks()
     update_scroll_region(app)
     draw_availability(app)
@@ -1037,8 +1442,16 @@ def update_metrics(app, available, selected, occupied):
 
 
 def on_seat_click(app, row, seat):
-    room = get_room(app["store"], app["active_room_id"])
+    room = get_room_view(app)
+    funcion = get_selected_function(app, room)
     if room is None:
+        return
+    if not funcion:
+        messagebox.showinfo(
+            "Selecciona una función",
+            "Crea o selecciona una función en la pestaña Funciones para gestionar reservas.",
+            parent=app["root"],
+        )
         return
     position = f"{row}_{seat}"
     reservation = room["reservas"].get(position)
@@ -1059,121 +1472,185 @@ def clear_selection(app):
 
 
 def clear_room_reservations_action(app):
-    room = get_room(app["store"], app["active_room_id"]) if app["active_room_id"] else None
-    if room is None:
+    room = get_room_view(app)
+    funcion = get_selected_function(app, room)
+    if room is None or not funcion:
+        messagebox.showinfo(
+            "Limpiar función",
+            "Selecciona una función para limpiar sus reservas.",
+            parent=app["root"],
+        )
         return
     if not room["reservas"]:
         messagebox.showinfo(
-            "Limpiar sala",
-            "No hay asientos ocupados en esta sala.",
+            "Limpiar función",
+            "No hay asientos ocupados en esta función.",
             parent=app["root"],
         )
         return
     confirmed = messagebox.askyesno(
-        "Limpiar sala",
-        f"¿Deseas liberar todos los asientos ocupados de {room['nombre']}?\n\n"
-        "Esta acción quitará todas las reservas de la sala.",
+        "Limpiar función",
+        f"¿Deseas liberar todos los asientos ocupados de esta función?\n\n"
+        f"{function_display_text(funcion)}\n{room['nombre']}",
         parent=app["root"],
     )
     if not confirmed:
         return
     try:
-        cleared = clear_room_reservations(app["store"], room["id"])
+        cleared = clear_room_reservations(app["store"], room["id"], app["active_function_id"])
     except (OSError, ValueError) as error:
-        messagebox.showerror("No se pudo limpiar la sala", str(error), parent=app["root"])
+        messagebox.showerror("No se pudo limpiar la función", str(error), parent=app["root"])
         return
     app["selected_seats"].clear()
     record_activity(
         app,
-        f"Sala limpiada · {cleared} asiento(s) liberado(s) · {room['nombre']}",
+        f"Función limpiada · {cleared} asiento(s) liberado(s) · {function_display_text(funcion)}",
     )
     refresh_rooms(app)
 
 
 def reserve_selected(app):
-    room = get_room(app["store"], app["active_room_id"])
-    if room is None or not app["selected_seats"]:
+    room = get_room_view(app)
+    funcion = get_selected_function(app, room)
+    if room is None or not funcion or not app["selected_seats"]:
         return
-    ticket = ticket_dialog(app, len(app["selected_seats"]))
-    if ticket is None:
+    selected = sorted(app["selected_seats"])
+    tickets = ticket_dialog(app, selected)
+    if tickets is None:
         return
     reservations = {
-        f"{row}_{seat}": {"ticket": ticket, "usuario": ""} for row, seat in app["selected_seats"]
+        f"{row}_{seat}": {"ticket": ticket, "usuario": ""} for (row, seat), ticket in tickets
     }
     try:
-        set_reservations(app["store"], room["id"], reservations)
+        set_reservations(app["store"], room["id"], app["active_function_id"], reservations)
     except (OSError, ValueError) as error:
         messagebox.showerror("Error al reservar", str(error), parent=app["root"])
         app["selected_seats"].clear()
         refresh_rooms(app)
         return
-    reserved_count = len(app["selected_seats"])
+    reserved_count = len(reservations)
+    labels = ", ".join(seat_label(row, seat) for row, seat in selected)
     app["selected_seats"].clear()
     record_activity(
-        app, f"{reserved_count} asiento(s) reservado(s) · Entrada {ticket} · {room['nombre']}"
+        app,
+        f"{reserved_count} asiento(s) reservado(s) · {labels} · {function_display_text(funcion)}",
     )
     refresh_rooms(app)
 
 
-def ticket_dialog(app, seat_count):
+def ticket_dialog(app, selected_seats):
     dialog = tk.Toplevel(app["root"])
     dialog.title("Confirmar reserva")
     dialog.configure(bg=COLORS["background"])
     dialog.transient(app["root"])
     dialog.resizable(False, False)
     dialog.grab_set()
-    dialog.geometry("440x280")
+    width = 520
+    height = min(520, 220 + 56 * len(selected_seats))
+    dialog.geometry(f"{width}x{height}")
     dialog.columnconfigure(0, weight=1)
+    dialog.rowconfigure(0, weight=1)
     card = card_panel(app, dialog, padding=22)
     card.grid(row=0, column=0, sticky="nsew", padx=14, pady=14)
-    label(app, card, "Confirmar reserva", size=15, bold=True).pack(anchor="w")
+    card.columnconfigure(0, weight=1)
+    card.rowconfigure(2, weight=1)
+    label(app, card, "Confirmar reserva", size=15, bold=True).grid(row=0, column=0, sticky="w")
     label(
         app,
         card,
-        f"Vas a reservar {seat_count} asiento(s). Escribe el número de entrada.",
+        "Asigna un número de entrada distinto a cada asiento seleccionado.",
         size=9,
         color=COLORS["muted"],
-        wraplength=350,
+        wraplength=430,
         justify="left",
-    ).pack(anchor="w", pady=(8, 18))
-    label(app, card, "NÚMERO DE ENTRADA", size=8, color=COLORS["muted"]).pack(anchor="w")
-    entry = tk.Entry(
-        card,
-        bg=COLORS["surface_alt"],
-        fg=COLORS["text"],
-        insertbackground=COLORS["text"],
-        relief="flat",
-        font=("Segoe UI", 10),
-        highlightthickness=1,
-        highlightbackground=COLORS["border"],
-        highlightcolor=COLORS["purple"],
-        bd=0,
+    ).grid(row=1, column=0, sticky="w", pady=(8, 14))
+
+    form_area = tk.Frame(card, bg=COLORS["surface"])
+    form_area.grid(row=2, column=0, sticky="nsew")
+    form_area.columnconfigure(0, weight=1)
+    form_area.rowconfigure(0, weight=1)
+    canvas = tk.Canvas(form_area, bg=COLORS["surface"], highlightthickness=0, height=220)
+    scrollbar = ttk.Scrollbar(
+        form_area, orient="vertical", command=canvas.yview, style="Dark.Vertical.TScrollbar"
     )
-    entry.pack(fill="x", ipady=9, pady=(6, 14))
-    result = {"ticket": None}
+    canvas.configure(yscrollcommand=scrollbar.set)
+    canvas.grid(row=0, column=0, sticky="nsew")
+    if len(selected_seats) > 4:
+        scrollbar.grid(row=0, column=1, sticky="ns")
+    rows_frame = tk.Frame(canvas, bg=COLORS["surface"])
+    window_id = canvas.create_window((0, 0), window=rows_frame, anchor="nw")
+    rows_frame.columnconfigure(1, weight=1)
+
+    entries = []
+    for index, (row, seat) in enumerate(selected_seats):
+        label(app, rows_frame, seat_label(row, seat), size=10, bold=True).grid(
+            row=index, column=0, sticky="w", padx=(0, 12), pady=6
+        )
+        entry = tk.Entry(
+            rows_frame,
+            bg=COLORS["surface_alt"],
+            fg=COLORS["text"],
+            insertbackground=COLORS["text"],
+            relief="flat",
+            font=("Segoe UI", 10),
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+            highlightcolor=COLORS["purple"],
+            bd=0,
+        )
+        entry.grid(row=index, column=1, sticky="ew", pady=6, ipady=7)
+        entries.append(((row, seat), entry))
+
+    def update_scroll(_event=None):
+        canvas.configure(scrollregion=canvas.bbox("all"))
+        canvas.itemconfigure(window_id, width=canvas.winfo_width())
+
+    rows_frame.bind("<Configure>", update_scroll)
+    canvas.bind("<Configure>", update_scroll)
+
+    result = {"tickets": None}
 
     def confirm():
-        ticket = entry.get().strip()
-        if not ticket:
-            messagebox.showwarning(
-                "Entrada obligatoria", "Escribe un número de entrada para continuar.", parent=dialog
-            )
-            entry.focus_set()
-            return
-        result["ticket"] = ticket
+        tickets = []
+        seen = set()
+        for (row, seat), entry in entries:
+            ticket = entry.get().strip()
+            if not ticket:
+                messagebox.showwarning(
+                    "Entrada obligatoria",
+                    f"Escribe el número de entrada para el asiento {seat_label(row, seat)}.",
+                    parent=dialog,
+                )
+                entry.focus_set()
+                return
+            if ticket in seen:
+                messagebox.showwarning(
+                    "Entrada duplicada",
+                    (
+                        f"El número de entrada '{ticket}' se repite. "
+                        "Cada asiento debe tener una entrada distinta."
+                    ),
+                    parent=dialog,
+                )
+                entry.focus_set()
+                return
+            seen.add(ticket)
+            tickets.append(((row, seat), ticket))
+        result["tickets"] = tickets
         dialog.destroy()
 
     buttons = tk.Frame(card, bg=COLORS["surface"])
-    buttons.pack(fill="x")
+    buttons.grid(row=3, column=0, sticky="e", pady=(14, 0))
     button(app, buttons, "Cancelar", dialog.destroy).pack(side="right")
     button(app, buttons, "✓  Confirmar reserva", confirm, primary=True).pack(
         side="right", padx=(0, 8)
     )
     dialog.bind("<Return>", lambda _event: confirm())
     dialog.bind("<Escape>", lambda _event: dialog.destroy())
-    entry.focus_set()
+    if entries:
+        entries[0][1].focus_set()
     app["root"].wait_window(dialog)
-    return result["ticket"]
+    return result["tickets"]
 
 
 def show_reservation(app, room, position, row, seat, reservation):
@@ -1183,10 +1660,14 @@ def show_reservation(app, room, position, row, seat, reservation):
     dialog.transient(app["root"])
     dialog.resizable(False, False)
     dialog.grab_set()
+    funcion = get_selected_function(app, room)
     card = card_panel(app, dialog, padding=20)
     card.pack(fill="both", expand=True, padx=14, pady=14)
-    label(app, card, f"Asiento F{row + 1} · C{seat + 1}", size=15, bold=True).pack(anchor="w")
-    label(app, card, room["nombre"], size=9, color=COLORS["muted"]).pack(anchor="w", pady=(3, 16))
+    label(app, card, f"Asiento {seat_label(row, seat)}", size=15, bold=True).pack(anchor="w")
+    subtitle = room["nombre"]
+    if funcion:
+        subtitle = f"{room['nombre']}  ·  {function_display_text(funcion)}"
+    label(app, card, subtitle, size=9, color=COLORS["muted"]).pack(anchor="w", pady=(3, 16))
     label(app, card, "NÚMERO DE ENTRADA", size=8, color=COLORS["muted"]).pack(anchor="w")
     label(app, card, reservation["ticket"], size=12, bold=True).pack(anchor="w", pady=(4, 18))
     actions = tk.Frame(card, bg=COLORS["surface"])
@@ -1194,12 +1675,16 @@ def show_reservation(app, room, position, row, seat, reservation):
 
     def release():
         try:
-            set_reservation(app["store"], room["id"], position, None)
+            set_reservation(app["store"], room["id"], app["active_function_id"], position, None)
         except (OSError, ValueError) as error:
             messagebox.showerror("Error al liberar", str(error), parent=dialog)
             return
         dialog.destroy()
-        record_activity(app, f"Asiento F{row + 1} · C{seat + 1} liberado · {room['nombre']}")
+        record_activity(
+            app,
+            f"Asiento {seat_label(row, seat)} liberado · "
+            f"{function_display_text(funcion) if funcion else room['nombre']}",
+        )
         refresh_rooms(app)
 
     button(app, actions, "Cerrar", dialog.destroy).pack(side="right")
@@ -1211,15 +1696,15 @@ def release_from_table(app, _event=None):
     selection = app["reservations_table"].selection()
     if not selection:
         return
-    values = app["reservations_table"].item(selection[0], "values")
-    room = get_room(app["store"], app["active_room_id"]) if app["active_room_id"] else None
+    position = str(selection[0])
+    room = get_room_view(app)
     if room is None:
         return
-    row, seat = (int(values[0][1:]) - 1, int(values[1][1:]) - 1)
-    position = f"{row}_{seat}"
     reservation = room["reservas"].get(position)
-    if reservation:
-        show_reservation(app, room, position, row, seat, reservation)
+    if reservation is None:
+        return
+    row, seat = map(int, position.split("_"))
+    show_reservation(app, room, position, row, seat, reservation)
 
 
 def add_room(app):
@@ -1231,19 +1716,21 @@ def add_room(app):
         int(match.group(1)) for room in rooms if (match := re.fullmatch(r"SALA-(\d+)", room["id"]))
     ]
     room_id = f"SALA-{max(numbers, default=0) + 1}"
-    room = {"id": room_id, **values, "reservas": {}}
+    room = {"id": room_id, **values}
     try:
         save_room(app["store"], room)
     except (OSError, ValueError) as error:
         messagebox.showerror("Error al agregar sala", str(error), parent=app["root"])
         return
     app["active_room_id"] = room_id
-    record_activity(app, f"Sala agregada ? {values['nombre']}")
+    app["active_function_id"] = None
+    record_activity(app, f"Sala agregada · {values['nombre']}")
     refresh_rooms(app)
 
 
 def edit_room(app):
-    room = get_room(app["store"], app["active_room_id"]) if app["active_room_id"] else None
+    room_id = app.get("active_room_id")
+    room = get_room(app["store"], room_id) if room_id else None
     if room is None:
         messagebox.showinfo(
             "Editar sala", "Primero agrega o selecciona una sala.", parent=app["root"]
@@ -1257,7 +1744,7 @@ def edit_room(app):
     except (OSError, ValueError) as error:
         messagebox.showerror("Error al editar sala", str(error), parent=app["root"])
         return
-    record_activity(app, f"Configuraci?n actualizada ? {room['nombre']}")
+    record_activity(app, f"Configuración actualizada · {room['nombre']}")
     refresh_rooms(app)
 
 
@@ -1268,25 +1755,22 @@ def room_dialog(app, title, room=None):
     dialog.transient(app["root"])
     dialog.resizable(True, True)
     dialog.grab_set()
-    dialog.geometry("560x520")
+    dialog.geometry("560x460")
 
     frame = ttk.Frame(dialog, padding=16)
     frame.pack(fill="both", expand=True)
     frame.columnconfigure(0, weight=1)
-    frame.rowconfigure(4, weight=1)
+    frame.rowconfigure(2, weight=1)
 
     ttk.Label(frame, text="Nombre de la sala").grid(row=0, column=0, sticky="w", pady=(0, 4))
     name_entry = ttk.Entry(frame)
-    name_entry.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+    name_entry.grid(row=1, column=0, sticky="ew", pady=(0, 12))
     name_entry.insert(0, room["nombre"] if room else "")
 
-    ttk.Label(frame, text="Pel?cula asignada").grid(row=2, column=0, sticky="w", pady=(0, 4))
-    movie_entry = ttk.Entry(frame)
-    movie_entry.grid(row=3, column=0, sticky="ew", pady=(0, 12))
-    movie_entry.insert(0, room["pelicula"] if room else "")
-
-    editor = ttk.LabelFrame(frame, text="Filas de la sala (configuraci?n particular)")
-    editor.grid(row=4, column=0, sticky="nsew")
+    editor = ttk.LabelFrame(
+        frame, text="Distribución de asientos (compartida por todas las funciones)"
+    )
+    editor.grid(row=2, column=0, sticky="nsew")
     editor.columnconfigure(0, weight=1)
     editor.rowconfigure(0, weight=1)
 
@@ -1305,7 +1789,7 @@ def room_dialog(app, title, room=None):
 
     controls = ttk.Frame(editor)
     controls.grid(row=1, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 10))
-    ttk.Label(controls, text="Asientos de la fila (1?30):").pack(side="left")
+    ttk.Label(controls, text="Asientos de la fila (1-30):").pack(side="left")
     seats_var = tk.StringVar(value="8")
     seats_spin = tk.Spinbox(
         controls, from_=1, to=MAX_ASIENTOS_POR_FILA, width=6, textvariable=seats_var
@@ -1317,8 +1801,13 @@ def room_dialog(app, title, room=None):
     def refresh_tree():
         for item in tree.get_children():
             tree.delete(item)
-        for index, row in enumerate(row_state["rows"], start=1):
-            tree.insert("", tk.END, iid=str(index - 1), values=(f"F{index:02d}", row["asientos"]))
+        for index, row in enumerate(row_state["rows"]):
+            tree.insert(
+                "",
+                tk.END,
+                iid=str(index),
+                values=(row_letter(index), row["asientos"]),
+            )
 
     def read_seats():
         try:
@@ -1332,15 +1821,15 @@ def room_dialog(app, title, room=None):
     def add_row():
         if len(row_state["rows"]) >= MAX_FILAS:
             messagebox.showwarning(
-                "L?mite de filas",
-                f"La sala permite como m?ximo {MAX_FILAS} filas.",
+                "Límite de filas",
+                f"La sala permite como máximo {MAX_FILAS} filas.",
                 parent=dialog,
             )
             return
         seats = read_seats()
         if seats is None:
             messagebox.showwarning(
-                "Valor inv?lido",
+                "Valor inválido",
                 "Ingresa una cantidad de asientos entre 1 y 30.",
                 parent=dialog,
             )
@@ -1359,7 +1848,7 @@ def room_dialog(app, title, room=None):
         seats = read_seats()
         if seats is None:
             messagebox.showwarning(
-                "Valor inv?lido",
+                "Valor inválido",
                 "Ingresa una cantidad de asientos entre 1 y 30.",
                 parent=dialog,
             )
@@ -1369,7 +1858,7 @@ def room_dialog(app, title, room=None):
         refresh_tree()
         tree.selection_set(str(index))
 
-    def remove_row():
+    def remove_row_selected():
         selection = tree.selection()
         if not selection:
             messagebox.showinfo(
@@ -1386,7 +1875,7 @@ def room_dialog(app, title, room=None):
         side="left", padx=(0, 6)
     )
     ttk.Button(buttons, text="Cambiar asientos", command=change_row).pack(side="left", padx=6)
-    ttk.Button(buttons, text="Quitar fila seleccionada", command=remove_row).pack(
+    ttk.Button(buttons, text="Quitar fila seleccionada", command=remove_row_selected).pack(
         side="left", padx=6
     )
 
@@ -1402,30 +1891,28 @@ def room_dialog(app, title, room=None):
 
     def submit():
         name = name_entry.get().strip()
-        movie = movie_entry.get().strip()
-        if not name or not movie:
+        if not name:
             messagebox.showwarning(
                 "Datos obligatorios",
-                "El nombre de la sala y la pel?cula son obligatorios.",
+                "El nombre de la sala es obligatorio.",
                 parent=dialog,
             )
             return
         if not row_state["rows"]:
             messagebox.showwarning(
-                "Configuraci?n inv?lida",
+                "Configuración inválida",
                 "La sala debe tener al menos una fila.",
                 parent=dialog,
             )
             return
         result["value"] = {
             "nombre": name,
-            "pelicula": movie,
             "filas_config": [dict(row) for row in row_state["rows"]],
         }
         dialog.destroy()
 
     footer = ttk.Frame(frame)
-    footer.grid(row=5, column=0, sticky="e", pady=(12, 0))
+    footer.grid(row=3, column=0, sticky="e", pady=(12, 0))
     ttk.Button(footer, text="Cancelar", command=dialog.destroy).pack(side="left", padx=4)
     ttk.Button(footer, text="Guardar", command=submit).pack(side="left", padx=4)
     dialog.bind("<Escape>", lambda _event: dialog.destroy())
